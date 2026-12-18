@@ -609,12 +609,21 @@ const SENSITIVE_PRIVATE_TABLES = new Set([
   'verification_codes',
 ]);
 
+const PUBLIC_LOOKUP_TABLES = new Set([
+  'user_links',
+]);
+
 function isSensitivePrivateTable(tableName: string): boolean {
   const lower = tableName.toLowerCase();
+  if (PUBLIC_LOOKUP_TABLES.has(lower)) return false;
   if (SENSITIVE_PRIVATE_TABLES.has(lower)) return true;
   return /^(?:user_|private_|payment|order|wallet|withdraw|payout|invoice|transaction|chat|message|token|secret|otp|bank_)/i.test(
     lower
   );
+}
+
+function stripSqlSingleQuotedLiterals(sql: string): string {
+  return sql.replace(/'(?:''|[^'])*'/g, "''");
 }
 
 function parseDisabledJwtEdgeFunctions(tomlContent: string): Set<string> {
@@ -775,18 +784,11 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
   const secDefinerFunctions = new Map<string, SecurityDefinerFnState>();
   const droppedColumns = new Map<string, DroppedColumnState>();
   const columnRegressionFindings: ColumnRegressionFinding[] = [];
-  const triggerSafetyFindings: TriggerSafetyFinding[] = [];
+  const viewColumnRegressions = new Map<string, ColumnRegressionFinding>();
+  const triggerSafetyMap = new Map<string, TriggerSafetyFinding>();
   const triggerSecDefinerAuthUidMap = new Map<string, TriggerSecDefinerTrapState>();
   const privilegedRpcMap = new Map<string, PrivilegedRpcState>();
   const revokedFromPublicSet = new Set<string>();
-
-  droppedColumns.set('public.profiles::email', {
-    table: 'public.profiles',
-    column: 'email',
-    file: '20260114000000_secure_profiles_columns.sql',
-    line: 57,
-    migrationIndex: 0,
-  });
 
   for (const filePath of sqlFiles) {
     try {
@@ -929,6 +931,19 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
           continue;
         }
 
+        // 4B. DO $$ ... pg_proc ... ALTER FUNCTION ... SET search_path ... $$
+        if (
+          /^DO\s+\$/i.test(sql) &&
+          /pg_proc/i.test(sql) &&
+          /ALTER\s+FUNCTION/i.test(sql) &&
+          /SET\s+search_path/i.test(sql)
+        ) {
+          for (const fn of secDefinerFunctions.values()) {
+            fn.hasSearchPath = true;
+          }
+          continue;
+        }
+
         // 5. DROP POLICY
         const dropPolicyMatch = sql.match(
           /^DROP\s+POLICY\s+(?:IF\s+EXISTS\s+)?("[^"]+"|[a-zA-Z0-9_]+)\s+ON\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
@@ -1055,19 +1070,21 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
               triggerSecDefinerAuthUidMap.delete(normFn.full);
             }
 
-            // Trigger Safety & Rollback Audit
+            // Trigger Safety & Rollback Audit (track latest definition per function)
             const doesSecondaryOps =
               /INSERT\s+INTO\s+(?:public\.)?notifications|net\.http_post|http_post|send-push|send-notification/i.test(
                 sql
               );
             const hasExceptionHandler = /EXCEPTION\s+WHEN\s+OTHERS\s+THEN/i.test(sql);
             if (doesSecondaryOps && !hasExceptionHandler) {
-              triggerSafetyFindings.push({
+              triggerSafetyMap.set(normFn.full, {
                 name: normFn.full,
                 table: 'transactional table',
                 file: relFile,
                 line: stmt.startLine,
               });
+            } else {
+              triggerSafetyMap.delete(normFn.full);
             }
           }
 
@@ -1093,6 +1110,19 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
             }
           }
 
+          continue;
+        }
+
+        // 8A. DROP FUNCTION [IF EXISTS]
+        const dropFnMatch = sql.match(
+          /^DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+        );
+        if (dropFnMatch) {
+          const normFn = normalizeSqlTableName(dropFnMatch[1]);
+          secDefinerFunctions.delete(normFn.full);
+          triggerSafetyMap.delete(normFn.full);
+          triggerSecDefinerAuthUidMap.delete(normFn.full);
+          privilegedRpcMap.delete(normFn.full);
           continue;
         }
 
@@ -1137,29 +1167,60 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
         }
 
         // 11. PostgreSQL Error 42703 (undefined_column) Scanner
-        for (const [colKey] of droppedColumns.entries()) {
-          const [tblFull, colName] = colKey.split('::');
-          const shortTbl = tblFull.replace('public.', '');
+        if (droppedColumns.size > 0 && !/DROP\s+COLUMN/i.test(sql)) {
+          const sqlNoStrings = stripSqlSingleQuotedLiterals(sql);
+          const viewMatch = sqlNoStrings.match(
+            /^CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+          );
+          const viewFull = viewMatch ? normalizeSqlTableName(viewMatch[1]).full : null;
+          if (viewFull) {
+            for (const key of viewColumnRegressions.keys()) {
+              if (key.startsWith(`${viewFull}::`)) {
+                viewColumnRegressions.delete(key);
+              }
+            }
+          }
 
-          const touchesTable = new RegExp(
-            `(?:FROM|JOIN|INTO|UPDATE)\\s+(?:public\\.)?${shortTbl}\\b(?:\\s+(?:AS\\s+)?([a-zA-Z0-9_]+))?`,
-            'i'
-          ).exec(sql);
-          if (touchesTable && !/DROP\s+COLUMN/i.test(sql)) {
-            const alias = touchesTable[1] || shortTbl;
-            const colRefRegex = new RegExp(
-              `(?:\\b${alias}\\.${colName}\\b|\\b${shortTbl}\\.${colName}\\b|\\b${colName}\\b)`,
+          const sqlReservedAliases = new Set([
+            'set', 'where', 'on', 'as', 'left', 'right', 'inner', 'outer', 'full',
+            'cross', 'join', 'values', 'select', 'returning', 'order', 'group', 'limit',
+          ]);
+
+          for (const [colKey] of droppedColumns.entries()) {
+            const [tblFull, colName] = colKey.split('::');
+            const shortTbl = tblFull.replace('public.', '');
+
+            const touchesTable = new RegExp(
+              `(?:FROM|JOIN|INTO|UPDATE)\\s+(?:public\\.)?${shortTbl}\\b(?:\\s+(?:AS\\s+)?([a-zA-Z0-9_]+))?`,
               'i'
-            );
-            if (colRefRegex.test(sql)) {
-              columnRegressionFindings.push({
+            ).exec(sqlNoStrings);
+            if (!touchesTable) continue;
+
+            const rawAlias = touchesTable[1]?.toLowerCase();
+            const alias = rawAlias && !sqlReservedAliases.has(rawAlias) ? rawAlias : null;
+
+            const qualifiedRefs = [
+              `(?:^|[^a-zA-Z0-9_.])${shortTbl}\\.${colName}\\b`,
+              ...(alias ? [`(?:^|[^a-zA-Z0-9_.])${alias}\\.${colName}\\b`] : []),
+              `INSERT\\s+INTO\\s+(?:public\\.)?${shortTbl}\\s*\\([^)]*\\b${colName}\\b`,
+              `UPDATE\\s+(?:public\\.)?${shortTbl}\\b[\\s\\S]{0,120}?\\bSET\\b[\\s\\S]{0,400}?\\b${colName}\\s*=`,
+            ];
+            const colRefRegex = new RegExp(qualifiedRefs.join('|'), 'i');
+
+            if (colRefRegex.test(sqlNoStrings)) {
+              const findingItem: ColumnRegressionFinding = {
                 id: `db-column-regression-${colName}-${path.basename(relFile)}-${stmt.startLine}`,
                 file: relFile,
                 line: stmt.startLine,
                 table: tblFull,
                 column: colName,
                 snippet: sql.slice(0, 160).replace(/\s+/g, ' '),
-              });
+              };
+              if (viewFull) {
+                viewColumnRegressions.set(`${viewFull}::${colKey}`, findingItem);
+              } else {
+                columnRegressionFindings.push(findingItem);
+              }
             }
           }
         }
@@ -1317,7 +1378,12 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
     }
   }
 
-  for (const cr of columnRegressionFindings) {
+  const allColumnRegressions = [
+    ...columnRegressionFindings,
+    ...viewColumnRegressions.values(),
+  ];
+
+  for (const cr of allColumnRegressions) {
     findings.push({
       id: cr.id,
       category: 'database-rls',
@@ -1332,7 +1398,7 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
     score -= 35;
   }
 
-  for (const tf of triggerSafetyFindings) {
+  for (const tf of triggerSafetyMap.values()) {
     findings.push({
       id: `db-trigger-unhandled-rollback-${tf.name.replace(/[^a-z0-9]+/gi, '-')}-${tf.line}`,
       category: 'database-rls',
@@ -1391,7 +1457,7 @@ export async function auditDatabaseRLS(targetDir: string): Promise<SecurityPilla
     rlsMissingCount === 0 &&
     dangerousPolicyCount === 0 &&
     unrevokedRpcCount === 0 &&
-    columnRegressionFindings.length === 0
+    allColumnRegressions.length === 0
   ) {
     findings.push({
       id: 'db-rls-coverage',
@@ -2109,13 +2175,16 @@ export async function auditApiSecrets(targetDir: string): Promise<SecurityPillar
         markCritical(75);
       }
 
-      if (isClientBundle && /\b127\.0\.0\.1\b/.test(outContent)) {
+      if (
+        isClientBundle &&
+        (/(?:https?|wss?):\/\/127\.0\.0\.1\b/.test(outContent) || /\b127\.0\.0\.1:\d{2,5}\b/.test(outContent))
+      ) {
         pushUniqueFinding({
           id: `prod-bundle-leak-127-${relOut}`,
           category: 'api-secrets',
           level: 'critical',
-          title: 'Bocoran Alamat Localhost (127.0.0.1) di Bundle Browser Client',
-          detail: `Berkas client bundle ${relOut} mengandung string "127.0.0.1" yang tidak valid untuk runtime browser pengguna.`,
+          title: 'Bocoran Alamat Endpoint Localhost (127.0.0.1) di Bundle Browser Client',
+          detail: `Berkas client bundle ${relOut} memuat URL/port localhost (127.0.0.1) yang tidak valid untuk runtime browser pengguna.`,
           file: relOut,
           remediation: 'Periksa variabel VITE_* pada .env / .env.local / .env.production lalu rebuild aplikasi.',
         });
@@ -2247,7 +2316,7 @@ export async function auditDependencies(targetDir: string): Promise<SecurityPill
   try {
     const { stdout } = await execAsync('npm audit --json --omit=dev', {
       cwd: targetDir,
-      timeout: 15000,
+      timeout: 30000,
     }).catch((err: unknown) => {
       const execErr = err as { stdout?: string };
       return { stdout: execErr.stdout || '' };
@@ -2313,7 +2382,7 @@ export async function auditDependencies(targetDir: string): Promise<SecurityPill
         score = 88;
       } else {
         status = 'passed';
-        score = 98;
+        score = total === 0 ? 100 : 98;
       }
 
       if (total === 0) {
