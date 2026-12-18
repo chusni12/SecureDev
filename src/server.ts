@@ -1,6 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
-import { runSecurityAudit } from './scanner.js';
+import { detectProjectStack, runSecurityAudit } from './scanner.js';
+import { SCRDEV_VERSION } from './utils.js';
 
 function renderDashboardHtml(defaultPath: string): string {
   const escapedDefault = defaultPath
@@ -14,7 +15,7 @@ function renderDashboardHtml(defaultPath: string): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ArtaSec — Standalone Security Scanner</title>
+  <title>ScrDev v${SCRDEV_VERSION} — Universal Multi-DB Security Scanner</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -44,10 +45,10 @@ function renderDashboardHtml(defaultPath: string): string {
       padding: 2px 8px;
       border-radius: 6px;
       background: #1e293b;
-      color: #fbbf24;
+      color: #38bdf8;
       border: 1px solid #334155;
     }
-    .controls { display: flex; gap: 8px; flex: 1; max-width: 680px; }
+    .controls { display: flex; gap: 8px; flex: 1; max-width: 700px; }
     input[type="text"] {
       flex: 1;
       background: #0f172a;
@@ -59,7 +60,7 @@ function renderDashboardHtml(defaultPath: string): string {
       font-family: ui-monospace, monospace;
     }
     button {
-      background: #f59e0b;
+      background: #0ea5e9;
       color: #020617;
       font-weight: 700;
       border: none;
@@ -84,6 +85,25 @@ function renderDashboardHtml(defaultPath: string): string {
       flex-wrap: wrap;
       gap: 12px;
     }
+    .stackbar {
+      padding: 8px 20px;
+      border-bottom: 1px solid #1e293b;
+      background: #0b1220;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      font-size: 12px;
+    }
+    .chip {
+      font-size: 11px;
+      font-family: ui-monospace, monospace;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #172554;
+      color: #93c5fd;
+      border: 1px solid #1d4ed8;
+    }
     .main {
       flex: 1;
       display: grid;
@@ -106,7 +126,7 @@ function renderDashboardHtml(defaultPath: string): string {
       border: 1px solid #1e293b;
       font-weight: 600;
     }
-    .tab.active { background: #f59e0b; color: #020617; border-color: #f59e0b; }
+    .tab.active { background: #0ea5e9; color: #020617; border-color: #0ea5e9; }
     .card {
       padding: 10px 12px;
       border-radius: 10px;
@@ -114,7 +134,7 @@ function renderDashboardHtml(defaultPath: string): string {
       background: #0b1220;
       cursor: pointer;
     }
-    .card.active { border-color: #f59e0b; background: #131c31; }
+    .card.active { border-color: #0ea5e9; background: #131c31; }
     .pill {
       display: inline-block;
       font-size: 10px;
@@ -138,14 +158,14 @@ function renderDashboardHtml(defaultPath: string): string {
       line-height: 1.5;
       white-space: pre-wrap;
     }
-    code { color: #fbbf24; font-family: ui-monospace, monospace; font-size: 12px; }
+    code { color: #38bdf8; font-family: ui-monospace, monospace; font-size: 12px; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
-      <strong>ArtaSec</strong>
-      <span class="badge">Standalone Pre-Flight Scanner</span>
+      <strong>ScrDev</strong>
+      <span class="badge">v${SCRDEV_VERSION} · Universal Multi-DB Scanner</span>
     </div>
     <div class="controls">
       <input id="pathInput" type="text" value="${escapedDefault}" placeholder="Path direktori proyek..." />
@@ -154,6 +174,7 @@ function renderDashboardHtml(defaultPath: string): string {
     </div>
   </header>
   <div id="summaryBar" class="summary">Siap memindai...</div>
+  <div id="stackBar" class="stackbar"></div>
   <div class="main">
     <div class="left">
       <div id="tabs" class="tabs"></div>
@@ -200,10 +221,20 @@ function renderDashboardHtml(defaultPath: string): string {
         r.summary.passedChecks + ' Info · ' + r.summary.warnings + ' Warning · ' + r.summary.criticals + ' Critical</div>' +
         '<div><strong>' + r.overallScore + '/100</strong></div>';
 
+      const s = r.detectedStack || {};
+      const chips = []
+        .concat((s.databases || []).map((d) => '<span class="chip">DB: ' + esc(d) + '</span>'))
+        .concat((s.orms || []).map((o) => '<span class="chip">ORM: ' + esc(o) + '</span>'))
+        .concat((s.clouds || []).map((c) => '<span class="chip">Cloud: ' + esc(c) + '</span>'))
+        .concat((s.frameworks || []).map((f) => '<span class="chip">FW: ' + esc(f) + '</span>'));
+      document.getElementById('stackBar').innerHTML =
+        '<strong style="color:#94a3b8;margin-right:4px">Detected Stack:</strong>' +
+        (chips.length > 0 ? chips.join('') : '<span class="chip">Universal</span>');
+
       const all = r.pillars.flatMap((p) => p.findings);
       const tabsHtml = ['<button class="tab ' + (selectedPillar === 'all' ? 'active' : '') + '" onclick="setPillar(\\'all\\')">Semua (' + all.length + ')</button>']
         .concat(r.pillars.map((p) =>
-          '<button class="tab ' + (selectedPillar === p.id ? 'active' : '') + '" onclick="setPillar(\\'' + p.id + '\\')">' + esc(p.name.split(' ')[0]) + ' (' + p.score + ')</button>'
+          '<button class="tab ' + (selectedPillar === p.id ? 'active' : '') + '" onclick="setPillar(\\'' + p.id + '\\')">' + esc(p.id) + ' (' + p.score + ')</button>'
         )).join('');
       document.getElementById('tabs').innerHTML = tabsHtml;
 
@@ -212,9 +243,10 @@ function renderDashboardHtml(defaultPath: string): string {
 
       document.getElementById('findingsList').innerHTML = list.map((f, idx) =>
         '<div class="card ' + (selectedFinding && selectedFinding.id === f.id ? 'active' : '') + '" onclick="selectFinding(' + idx + ')">' +
-          '<div style="display:flex;justify-content:space-between;margin-bottom:4px">' +
-            '<span class="pill ' + esc(f.level) + '">' + esc(f.level) + '</span>' +
-            '<span style="font-size:11px;color:#64748b">' + esc(f.category) + '</span>' +
+          '<div style="display:flex;justify-content:space-between;margin-bottom:4px;gap:6px">' +
+            '<div><span class="pill ' + esc(f.level) + '">' + esc(f.level) + '</span>' +
+            (f.cwe ? ' <span style="font-size:10px;color:#94a3b8">' + esc(f.cwe) + '</span>' : '') + '</div>' +
+            '<span style="font-size:11px;color:#64748b">' + esc(f.provider || f.category) + '</span>' +
           '</div>' +
           '<div style="font-weight:600;font-size:13px">' + esc(f.title) + '</div>' +
         '</div>'
@@ -224,10 +256,12 @@ function renderDashboardHtml(defaultPath: string): string {
         const f = selectedFinding;
         document.getElementById('inspector').innerHTML =
           '<span class="pill ' + esc(f.level) + '">' + esc(f.level) + '</span>' +
+          (f.cwe ? ' <span class="badge">' + esc(f.cwe) + '</span>' : '') +
+          (f.provider ? ' <span class="badge">' + esc(f.provider) + '</span>' : '') +
           '<h2 style="margin:8px 0 4px 0;font-size:18px">' + esc(f.title) + '</h2>' +
           (f.file ? '<div>Lokasi: <code>' + esc(f.file + (f.line ? ':' + f.line : '')) + '</code></div>' : '') +
           '<div class="box"><strong>Detail:</strong>\\n' + esc(f.detail) + '</div>' +
-          (f.remediation ? '<div class="box" style="border-color:#78350f"><strong>Rekomendasi Perbaikan:</strong>\\n' + esc(f.remediation) + '</div>' : '');
+          (f.remediation ? '<div class="box" style="border-color:#0369a1"><strong>Rekomendasi Perbaikan:</strong>\\n' + esc(f.remediation) + '</div>' : '');
       }
     }
 
@@ -244,7 +278,7 @@ function renderDashboardHtml(defaultPath: string): string {
       const actionable = currentReport.pillars.flatMap((p) => p.findings).filter((f) => f.level !== 'info');
       const text = actionable.length === 0
         ? 'Tidak ada temuan critical atau warning.'
-        : '[SISTEM AUTO-FIX SEMUA TEMUAN]:\\n' + actionable.map((f, i) =>
+        : '[ScrDev AUTO-FIX SEMUA TEMUAN]:\\n' + actionable.map((f, i) =>
             (i + 1) + '. [' + f.level.toUpperCase() + '] ' + f.title + ' (' + (f.file || f.category) + '): ' + f.detail
           ).join('\\n');
       await navigator.clipboard.writeText(text);
@@ -285,6 +319,21 @@ export function startSecurityServer(options: { port: number; defaultPath: string
       return;
     }
 
+    if (reqUrl.pathname === '/api/security/stack' && req.method === 'GET') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      try {
+        const rawProjectPath = reqUrl.searchParams.get('projectPath') || defaultPath;
+        const stack = detectProjectStack(path.resolve(rawProjectPath));
+        res.statusCode = 200;
+        res.end(JSON.stringify({ success: true, stack }));
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Gagal mendeteksi stack';
+        res.statusCode = 500;
+        res.end(JSON.stringify({ success: false, error: message }));
+      }
+      return;
+    }
+
     if (reqUrl.pathname === '/' && req.method === 'GET') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.statusCode = 200;
@@ -298,8 +347,10 @@ export function startSecurityServer(options: { port: number; defaultPath: string
   });
 
   server.listen(options.port, '127.0.0.1', () => {
-    console.log(`ArtaSec Web Dashboard & API aktif di http://127.0.0.1:${options.port}`);
-    console.log(`Endpoint Audit JSON: http://127.0.0.1:${options.port}/api/security/audit?projectPath=${encodeURIComponent(defaultPath)}`);
+    console.log(`ScrDev v${SCRDEV_VERSION} Web Dashboard & API aktif di http://127.0.0.1:${options.port}`);
+    console.log(
+      `Endpoint Audit JSON: http://127.0.0.1:${options.port}/api/security/audit?projectPath=${encodeURIComponent(defaultPath)}`
+    );
   });
 
   return server;

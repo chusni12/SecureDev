@@ -1,12 +1,35 @@
 {
-  "name": "artasec",
-  "version": "1.0.0",
-  "description": "ArtaSec - Standalone Pre-Flight & Static Security Scanner (CLI, Web Dashboard, MCP Server & Node SDK)",
+  "name": "scrdev",
+  "version": "2.0.0",
+  "description": "ScrDev — Universal Multi-Database, Cloud & Pre-Flight Static Security Scanner (CLI, Web Dashboard, MCP Server & Node SDK)",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chusni12/SecureDev.git"
+  },
+  "homepage": "https://github.com/chusni12/SecureDev",
+  "bugs": {
+    "url": "https://github.com/chusni12/SecureDev/issues"
+  },
+  "keywords": [
+    "security",
+    "scanner",
+    "sast",
+    "supabase",
+    "mongodb",
+    "cloudflare",
+    "firebase",
+    "prisma",
+    "drizzle",
+    "redis",
+    "docker",
+    "mcp",
+    "scrdev"
+  ],
   "bin": {
-    "artasec": "./bin/artasec.js"
+    "scrdev": "./bin/scrdev.js"
   },
   "files": [
     "bin",
@@ -16,9 +39,11 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "scan": "node ./bin/artasec.js scan",
-    "serve": "node ./bin/artasec.js serve",
-    "mcp": "node ./bin/artasec.js mcp"
+    "test": "npm run build && node --test test/scrdev.test.mjs",
+    "scan": "node ./bin/scrdev.js scan",
+    "detect": "node ./bin/scrdev.js detect",
+    "serve": "node ./bin/scrdev.js serve",
+    "mcp": "node ./bin/scrdev.js mcp"
   },
   "devDependencies": {
     "@types/node": "^22.7.5",

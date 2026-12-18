@@ -1,0 +1,364 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  detectProjectStack,
+  formatAutoFixPrompt,
+  formatMarkdownReport,
+  formatTerminalReport,
+  runSecurityAudit,
+} from '../dist/index.js';
+
+function createTempProject(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scrdev-test-'));
+  for (const [relPath, content] of Object.entries(files)) {
+    const full = path.join(dir, relPath);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf-8');
+  }
+  return dir;
+}
+
+function cleanup(dir) {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+test('Clean generic Node project passes with zero false positives', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ name: 'clean-app', scripts: { build: 'echo ok' } }),
+    'src/app.js': 'export function greet(name) { return `Hello ${name}`; }\n',
+  });
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.tool, 'ScrDev');
+    assert.equal(report.overallStatus, 'passed');
+    assert.equal(report.overallScore, 100);
+    assert.equal(report.canDeploy, true);
+    assert.equal(report.summary.criticals, 0);
+    assert.equal(report.summary.warnings, 0);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('Supabase scanner catches missing RLS, dangerous USING(true) policy, and unrevoked privileged RPC', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { '@supabase/supabase-js': '^2.0.0' } }),
+    'supabase/migrations/001_init.sql': `
+      CREATE TABLE public.orders (id uuid primary key, user_id uuid, total int);
+      CREATE TABLE public.profiles (id uuid primary key, bio text);
+      ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY "open_all" ON public.profiles FOR ALL TO public USING (true) WITH CHECK (true);
+      CREATE FUNCTION public.credit_wallet(uid uuid, amt int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
+      BEGIN UPDATE public.orders SET total = amt; END;
+      $$;
+    `,
+  });
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.databases.includes('supabase'));
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.includes('rls-missing-orders')));
+    assert.ok(ids.some((id) => id.includes('rls-dangerous-policy-profiles')));
+    assert.ok(ids.some((id) => id.includes('db-rpc-unrevoked-privileged')));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('MongoDB scanner catches $where, direct req.body query, tls=false, strictQuery=false, and URI leak', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { mongoose: '^8.0.0', express: '^4.19.0' } }),
+    'server/users.js': `
+      import mongoose from 'mongoose';
+      mongoose.set('strictQuery', false);
+      const uri = 'mongodb+srv://admin:SuperSecretPass99@cluster0.mongodb.net/prod?tls=false';
+      export async function login(req, res) {
+        const u1 = await User.findOne(req.body);
+        const u2 = await User.find({ $where: 'this.age > 18' });
+        return res.json({ u1, u2 });
+      }
+    `,
+  });
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.databases.includes('mongodb'));
+    assert.ok(stack.orms.includes('mongoose'));
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('mongo-nosql-where')));
+    assert.ok(ids.some((id) => id.startsWith('mongo-direct-req-input')));
+    assert.ok(ids.some((id) => id.startsWith('mongo-tls-disabled')));
+    assert.ok(ids.some((id) => id.startsWith('mongo-mongoose-strict-false')));
+    assert.ok(ids.some((id) => id.includes('secret-mongodb-uri')));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('Cloudflare scanner catches Wrangler [vars] secrets, D1 SQL injection, and unvalidated R2 key', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { hono: '^4.0.0' }, devDependencies: { wrangler: '^3.0.0' } }),
+    'wrangler.toml': `
+      name = "my-worker"
+      [[d1_databases]]
+      binding = "DB"
+      database_name = "prod"
+      [[r2_buckets]]
+      binding = "BUCKET"
+      bucket_name = "uploads"
+      [vars]
+      PUBLIC_APP_NAME = "demo"
+      JWT_SECRET = "my-super-real-secret-value-123"
+    `,
+    'src/index.ts': `
+      export default {
+        async fetch(req: Request, env: any) {
+          const url = new URL(req.url);
+          const id = url.searchParams.get('id');
+          await env.DB.prepare(\`SELECT * FROM users WHERE id = '\${id}'\`).first();
+          const obj = await env.BUCKET.get(url.pathname);
+          return new Response(obj?.body);
+        }
+      };
+    `,
+  });
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.clouds.includes('cloudflare'));
+    assert.ok(stack.databases.includes('cloudflare-d1'));
+    assert.ok(stack.databases.includes('cloudflare-r2'));
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.includes('cf-wrangler-secret-var-JWT_SECRET')));
+    assert.ok(ids.some((id) => id.startsWith('cf-d1-sqli')));
+    assert.ok(ids.some((id) => id.startsWith('cf-r2-key-unvalidated')));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('Firebase scanner catches open Firestore rules, test-mode rule, open RTDB rules, and Admin SA JSON', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { firebase: '^11.0.0' } }),
+    'firestore.rules': `
+      rules_version = '2';
+      service cloud.firestore {
+        match /databases/{database}/documents {
+          match /orders/{orderId} {
+            allow read, write: if true;
+          }
+          match /temp/{doc} {
+            allow read, write: if request.time < timestamp.date(2024, 1, 1);
+          }
+        }
+      }
+    `,
+    'database.rules.json': JSON.stringify({ rules: { '.read': true, '.write': true } }),
+    'firebase-admin-key.json': JSON.stringify({
+      type: 'service_account',
+      client_email: 'firebase-adminsdk@demo.iam.gserviceaccount.com',
+      private_key: '-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBg==\n-----END PRIVATE KEY-----\n',
+    }),
+  });
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.clouds.includes('firebase'));
+    assert.ok(stack.databases.includes('firebase-firestore'));
+    assert.ok(stack.databases.includes('firebase-rtdb'));
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('firebase-open-rule')));
+    assert.ok(ids.some((id) => id.startsWith('firebase-test-mode-rule')));
+    assert.ok(ids.some((id) => id.startsWith('firebase-rtdb-open')));
+    assert.ok(ids.some((id) => id.startsWith('firebase-service-account-json')));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('SQL/ORM scanner catches Prisma unsafe raw, hardcoded schema URL, Drizzle sql.raw, TypeORM synchronize, sslmode=disable', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({
+      dependencies: { '@prisma/client': '^6.0.0', 'drizzle-orm': '^0.38.0', typeorm: '^0.3.20' },
+    }),
+    'prisma/schema.prisma': `
+      datasource db {
+        provider = "postgresql"
+        url = "postgresql://root:secret123@db.prod.internal:5432/app?sslmode=disable"
+      }
+    `,
+    'server/db.ts': `
+      export async function badQueries(prisma: any, db: any, id: string) {
+        const ds = { synchronize: true, ssl: { rejectUnauthorized: false } };
+        await prisma.$queryRawUnsafe(\`SELECT * FROM users WHERE id = \${id}\`);
+        await db.execute(sql.raw(\`DELETE FROM logs WHERE id = \${id}\`));
+        return ds;
+      }
+    `,
+  });
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.orms.includes('prisma'));
+    assert.ok(stack.orms.includes('drizzle'));
+    assert.ok(stack.orms.includes('typeorm'));
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('prisma-hardcoded-db-url')));
+    assert.ok(ids.some((id) => id.startsWith('prisma-raw-unsafe-sqli')));
+    assert.ok(ids.some((id) => id.startsWith('drizzle-sql-raw-sqli')));
+    assert.ok(ids.some((id) => id.startsWith('typeorm-synchronize-true')));
+    assert.ok(ids.some((id) => id.startsWith('sql-ssl-disabled')));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('Redis, AWS, and Docker scanners detect plaintext Redis, S3 public ACL, DynamoDB injection, and Docker risks', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({
+      dependencies: {
+        ioredis: '^5.0.0',
+        '@aws-sdk/client-s3': '^3.0.0',
+        '@aws-sdk/client-dynamodb': '^3.0.0',
+      },
+    }),
+    '.env.production': 'REDIS_URL=redis://redis.prod.example.com:6379\n',
+    'server/cloud.ts': `
+      export async function risky(redis: any, s3: any, ddb: any, userId: string) {
+        await redis.flushall();
+        await redis.eval(\`return redis.call('GET', '\${userId}')\`, 0);
+        await s3.putObject({ Bucket: 'b', Key: 'k', ACL: 'public-read-write' });
+        await ddb.scan({ TableName: 'T', FilterExpression: \`userId = \${userId}\` });
+      }
+    `,
+    'docker-compose.yml': `
+services:
+  db:
+    image: postgres:16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+`,
+    Dockerfile: `
+FROM node:22-alpine
+ENV API_SECRET=super_hardcoded_secret_value
+CMD ["node", "index.js"]
+`,
+  });
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.databases.includes('redis'));
+    assert.ok(stack.databases.includes('dynamodb'));
+    assert.ok(stack.databases.includes('s3'));
+    assert.equal(stack.hasDocker, true);
+
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('redis-plaintext-uri')));
+    assert.ok(ids.some((id) => id.startsWith('redis-dangerous-flush')));
+    assert.ok(ids.some((id) => id.startsWith('redis-lua-injection')));
+    assert.ok(ids.some((id) => id.startsWith('aws-s3-public-acl')));
+    assert.ok(ids.some((id) => id.startsWith('aws-dynamodb-expr-injection')));
+    assert.ok(ids.some((id) => id.startsWith('docker-db-port-exposed')));
+    assert.ok(ids.some((id) => id.startsWith('docker-pg-trust-auth')));
+    assert.ok(ids.some((id) => id.startsWith('docker-weak-db-password')));
+    assert.ok(ids.some((id) => id.startsWith('docker-dockerfile-secret')));
+    assert.ok(ids.includes('docker-runs-as-root'));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('Universal Secrets & Web/Auth SAST catches NEXT_PUBLIC_ secret, JWT secret, CORS wildcard+creds, TLS off, XSS', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { next: '^15.0.0', express: '^4.19.0' } }),
+    '.env': 'NEXT_PUBLIC_DATABASE_URL=postgres://u:p@db.host/app\n',
+    'server/auth.ts': `
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+      const token = jwt.sign({ role: 'admin' }, 'hardcoded-secret-key');
+      const corsCfg = { origin: '*', credentials: true };
+      export const x = { token, corsCfg };
+    `,
+    'app/page.tsx': `
+      export default function Page({ html }: { html: string }) {
+        return <div dangerouslySetInnerHTML={{ __html: html }} />;
+      }
+    `,
+  });
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.includes('env-public-secret-expose')));
+    assert.ok(ids.some((id) => id.startsWith('web-tls-verification-disabled')));
+    assert.ok(ids.some((id) => id.startsWith('auth-jwt-hardcoded-secret')));
+    assert.ok(ids.some((id) => id.startsWith('web-cors-wildcard-credentials')));
+    assert.ok(ids.some((id) => id.startsWith('web-xss-unsanitized-html')));
+
+    const md = formatMarkdownReport(report);
+    const term = formatTerminalReport(report);
+    const prompt = formatAutoFixPrompt(report);
+    assert.ok(md.includes('ScrDev'));
+    assert.ok(term.includes('ScrDev'));
+    assert.ok(prompt.includes('ScrDev AUTO-FIX'));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('CLI detect/scan and MCP stdio server respond properly', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const cliPath = path.join(rootDir, 'bin', 'scrdev.js');
+
+  const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
+  assert.equal(ver.status, 0);
+  assert.equal(ver.stdout.trim(), '2.0.0');
+
+  const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
+  assert.equal(detect.status, 0);
+  const stack = JSON.parse(detect.stdout);
+  assert.ok(stack.languages.includes('TypeScript'));
+
+  const mcpInput = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'scrdev_detect_stack', arguments: { projectPath: rootDir } },
+    }),
+  ].join('\n') + '\n';
+
+  const mcpRes = spawnSync(process.execPath, [cliPath, 'mcp'], {
+    input: mcpInput,
+    encoding: 'utf-8',
+  });
+  assert.equal(mcpRes.status, 0);
+  const lines = mcpRes.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0].result.serverInfo.name, 'scrdev');
+  const toolNames = lines[1].result.tools.map((t) => t.name);
+  assert.deepEqual(toolNames, ['scrdev_scan', 'scrdev_autofix_prompt', 'scrdev_detect_stack']);
+  assert.ok(lines[2].result.content[0].text.includes('TypeScript'));
+});
+
+test('Self-scan on SecureDev codebase itself passes cleanly without false positives', async () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const report = await runSecurityAudit(rootDir, { skipDeps: true, skipGitFetch: true });
+  assert.equal(report.overallStatus, 'passed', JSON.stringify(report.pillars.flatMap((p) => p.findings), null, 2));
+  assert.equal(report.overallScore, 100);
+});

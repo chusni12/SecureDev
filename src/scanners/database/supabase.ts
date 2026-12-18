@@ -1,0 +1,779 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { SecurityFinding } from '../../types.js';
+import {
+  DEFAULT_EXCLUDE_DIRS,
+  extractBalancedParenExpr,
+  getLineNumber,
+  hasOwnerOrAuthFilter,
+  isAlwaysTrueExpr,
+  isSensitivePrivateTable,
+  normalizeSqlTableName,
+  readFileSafe,
+  splitSqlStatementsWithLines,
+  stripSqlCommentsPreserveLines,
+  stripSqlSingleQuotedLiterals,
+  walkFiles,
+} from '../../utils.js';
+
+export interface SubScannerResult {
+  provider: string;
+  findings: SecurityFinding[];
+  penalty: number;
+  hasCritical: boolean;
+  hasWarning: boolean;
+}
+
+export async function scanSupabase(targetDir: string): Promise<SubScannerResult> {
+  const findings: SecurityFinding[] = [];
+  let penalty = 0;
+  let hasCritical = false;
+  let hasWarning = false;
+
+  const migrationsDir = path.join(targetDir, 'supabase', 'migrations');
+  let sqlFiles: string[] = [];
+
+  if (fs.existsSync(migrationsDir)) {
+    sqlFiles = walkFiles(migrationsDir, new Set(['.sql']), DEFAULT_EXCLUDE_DIRS, false);
+    sqlFiles.sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
+  }
+
+  if (sqlFiles.length === 0) {
+    const fallbackDirs = [path.join(targetDir, 'supabase'), path.join(targetDir, 'scripts', 'sql')];
+    for (const dir of fallbackDirs) {
+      if (fs.existsSync(dir)) {
+        try {
+          const entries = fs.readdirSync(dir, { withFileTypes: true });
+          for (const entry of entries) {
+            if (entry.isFile() && entry.name.endsWith('.sql')) {
+              sqlFiles.push(path.join(dir, entry.name));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    sqlFiles.sort((a, b) => path.basename(a).localeCompare(path.basename(b)));
+  }
+
+  if (sqlFiles.length === 0) {
+    findings.push({
+      id: 'supabase-no-migrations',
+      category: 'database-security',
+      provider: 'supabase',
+      level: 'warning',
+      title: '[Supabase] Tidak Ada Berkas Migrasi SQL Ditemukan',
+      detail: 'Proyek terdeteksi memakai Supabase, tetapi direktori supabase/migrations tidak memuat berkas SQL untuk diaudit RLS-nya.',
+      remediation: 'Sinkronkan skema dengan `supabase db pull` dan simpan migrasi di `supabase/migrations/` agar RLS terverifikasi.',
+    });
+    return { provider: 'supabase', findings, penalty: 15, hasCritical: false, hasWarning: true };
+  }
+
+  interface TableRlsState {
+    table: string;
+    full: string;
+    file: string;
+    line: number;
+    createdInMigration: boolean;
+    rlsEnabled: boolean;
+    rlsDisabledExplicitly: boolean;
+    disableFile?: string;
+    disableLine?: number;
+  }
+
+  interface PolicyState {
+    name: string;
+    table: string;
+    fullTable: string;
+    command: 'ALL' | 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
+    roles: string[];
+    usingExpr?: string;
+    withCheckExpr?: string;
+    file: string;
+    line: number;
+  }
+
+  interface SecurityDefinerFnState {
+    name: string;
+    hasSearchPath: boolean;
+    file: string;
+    line: number;
+  }
+
+  interface DroppedColumnState {
+    table: string;
+    column: string;
+    file: string;
+    line: number;
+  }
+
+  interface ColumnRegressionFinding {
+    id: string;
+    file: string;
+    line: number;
+    table: string;
+    column: string;
+    snippet: string;
+  }
+
+  interface TriggerSafetyFinding {
+    name: string;
+    file: string;
+    line: number;
+  }
+
+  interface TriggerSecDefinerTrapState {
+    name: string;
+    file: string;
+    line: number;
+  }
+
+  interface PrivilegedRpcState {
+    name: string;
+    hasInternalAuthCheck: boolean;
+    file: string;
+    line: number;
+  }
+
+  const tables = new Map<string, TableRlsState>();
+  const activePolicies = new Map<string, PolicyState>();
+  const secDefinerFunctions = new Map<string, SecurityDefinerFnState>();
+  const droppedColumns = new Map<string, DroppedColumnState>();
+  const columnRegressionFindings: ColumnRegressionFinding[] = [];
+  const viewColumnRegressions = new Map<string, ColumnRegressionFinding>();
+  const triggerSafetyMap = new Map<string, TriggerSafetyFinding>();
+  const triggerSecDefinerAuthUidMap = new Map<string, TriggerSecDefinerTrapState>();
+  const privilegedRpcMap = new Map<string, PrivilegedRpcState>();
+  const revokedFromPublicSet = new Set<string>();
+
+  for (const filePath of sqlFiles) {
+    const rawContent = readFileSafe(filePath);
+    if (!rawContent) continue;
+    const relFile = path.relative(targetDir, filePath);
+    const cleanSql = stripSqlCommentsPreserveLines(rawContent);
+    const statements = splitSqlStatementsWithLines(cleanSql);
+
+    for (const stmt of statements) {
+      const sql = stmt.sql;
+
+      // 1. CREATE TABLE
+      if (
+        /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:UNLOGGED\s+)?TABLE\b/i.test(sql) &&
+        !/^CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\b/i.test(sql)
+      ) {
+        const m = sql.match(
+          /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+        );
+        if (m) {
+          const norm = normalizeSqlTableName(m[1]);
+          if (norm.schema === 'public' && !tables.has(norm.full)) {
+            tables.set(norm.full, {
+              table: norm.table,
+              full: norm.full,
+              file: relFile,
+              line: stmt.startLine,
+              createdInMigration: true,
+              rlsEnabled: false,
+              rlsDisabledExplicitly: false,
+            });
+          }
+        }
+        continue;
+      }
+
+      // 2. DROP TABLE
+      if (/^DROP\s+TABLE\b/i.test(sql)) {
+        const m = sql.match(
+          /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+        );
+        if (m) {
+          const norm = normalizeSqlTableName(m[1]);
+          tables.delete(norm.full);
+          for (const key of activePolicies.keys()) {
+            if (key.startsWith(`${norm.full}::`)) activePolicies.delete(key);
+          }
+        }
+        continue;
+      }
+
+      // 3. ALTER TABLE ... ENABLE/DISABLE RLS
+      const rlsEnableMatch = sql.match(
+        /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)[\s\S]*\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i
+      );
+      if (rlsEnableMatch) {
+        const norm = normalizeSqlTableName(rlsEnableMatch[1]);
+        if (norm.schema === 'public') {
+          const existing = tables.get(norm.full);
+          if (existing) {
+            existing.rlsEnabled = true;
+            existing.rlsDisabledExplicitly = false;
+          } else {
+            tables.set(norm.full, {
+              table: norm.table,
+              full: norm.full,
+              file: relFile,
+              line: stmt.startLine,
+              createdInMigration: false,
+              rlsEnabled: true,
+              rlsDisabledExplicitly: false,
+            });
+          }
+        }
+        continue;
+      }
+
+      const rlsDisableMatch = sql.match(
+        /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)[\s\S]*\bDISABLE\s+ROW\s+LEVEL\s+SECURITY\b/i
+      );
+      if (rlsDisableMatch) {
+        const norm = normalizeSqlTableName(rlsDisableMatch[1]);
+        if (norm.schema === 'public') {
+          const existing = tables.get(norm.full);
+          if (existing) {
+            existing.rlsEnabled = false;
+            existing.rlsDisabledExplicitly = true;
+            existing.disableFile = relFile;
+            existing.disableLine = stmt.startLine;
+          } else {
+            tables.set(norm.full, {
+              table: norm.table,
+              full: norm.full,
+              file: relFile,
+              line: stmt.startLine,
+              createdInMigration: false,
+              rlsEnabled: false,
+              rlsDisabledExplicitly: true,
+              disableFile: relFile,
+              disableLine: stmt.startLine,
+            });
+          }
+        }
+        continue;
+      }
+
+      // 4. DO $$ ... DROP POLICY ... pg_policies
+      if (/^DO\s+\$/i.test(sql) && /pg_policies/i.test(sql) && /DROP\s+POLICY/i.test(sql)) {
+        const singleTableMatch = sql.match(/tablename\s*=\s*'([a-zA-Z0-9_]+)'/gi);
+        if (singleTableMatch) {
+          for (const tm of singleTableMatch) {
+            const nameMatch = tm.match(/'([a-zA-Z0-9_]+)'/);
+            if (nameMatch) {
+              const targetFull = `public.${nameMatch[1].toLowerCase()}`;
+              for (const key of activePolicies.keys()) {
+                if (key.startsWith(`${targetFull}::`)) activePolicies.delete(key);
+              }
+            }
+          }
+        }
+        const inListMatch = sql.match(/tablename\s+IN\s*\(([^)]+)\)/i);
+        if (inListMatch) {
+          const items = inListMatch[1].match(/'([a-zA-Z0-9_]+)'/g) || [];
+          for (const quoted of items) {
+            const targetFull = `public.${quoted.replace(/'/g, '').toLowerCase()}`;
+            for (const key of activePolicies.keys()) {
+              if (key.startsWith(`${targetFull}::`)) activePolicies.delete(key);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 4B. DO $$ ... pg_proc ... ALTER FUNCTION ... SET search_path
+      if (
+        /^DO\s+\$/i.test(sql) &&
+        /pg_proc/i.test(sql) &&
+        /ALTER\s+FUNCTION/i.test(sql) &&
+        /SET\s+search_path/i.test(sql)
+      ) {
+        for (const fn of secDefinerFunctions.values()) fn.hasSearchPath = true;
+        continue;
+      }
+
+      // 5. DROP POLICY
+      const dropPolicyMatch = sql.match(
+        /^DROP\s+POLICY\s+(?:IF\s+EXISTS\s+)?("[^"]+"|[a-zA-Z0-9_]+)\s+ON\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+      );
+      if (dropPolicyMatch) {
+        const policyName = dropPolicyMatch[1].replace(/^"|"$/g, '').toLowerCase();
+        const norm = normalizeSqlTableName(dropPolicyMatch[2]);
+        activePolicies.delete(`${norm.full}::${policyName}`);
+        continue;
+      }
+
+      // 6. CREATE POLICY
+      const createPolicyMatch = sql.match(
+        /^CREATE\s+POLICY\s+("[^"]+"|[a-zA-Z0-9_]+)\s+ON\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)([\s\S]*)$/i
+      );
+      if (createPolicyMatch) {
+        const policyName = createPolicyMatch[1].replace(/^"|"$/g, '');
+        const norm = normalizeSqlTableName(createPolicyMatch[2]);
+        const body = createPolicyMatch[3];
+        const forMatch = body.match(/\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b/i);
+        const command = (forMatch ? forMatch[1].toUpperCase() : 'ALL') as PolicyState['command'];
+        const toMatch = body.match(/\bTO\s+([a-zA-Z0-9_,\s]+?)(?=\s+(?:USING|WITH\s+CHECK)\b|$)/i);
+        const roles = toMatch
+          ? toMatch[1].split(',').map((r) => r.trim().toLowerCase()).filter(Boolean)
+          : ['public'];
+
+        activePolicies.set(`${norm.full}::${policyName.toLowerCase()}`, {
+          name: policyName,
+          table: norm.table,
+          fullTable: norm.full,
+          command,
+          roles,
+          usingExpr: extractBalancedParenExpr(body, /\bUSING\b/i),
+          withCheckExpr: extractBalancedParenExpr(body, /\bWITH\s+CHECK\b/i),
+          file: relFile,
+          line: stmt.startLine,
+        });
+        continue;
+      }
+
+      // 7. ALTER POLICY
+      const alterPolicyMatch = sql.match(
+        /^ALTER\s+POLICY\s+("[^"]+"|[a-zA-Z0-9_]+)\s+ON\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)([\s\S]*)$/i
+      );
+      if (alterPolicyMatch) {
+        const policyName = alterPolicyMatch[1].replace(/^"|"$/g, '');
+        const norm = normalizeSqlTableName(alterPolicyMatch[2]);
+        const body = alterPolicyMatch[3];
+        const key = `${norm.full}::${policyName.toLowerCase()}`;
+
+        const existing = activePolicies.get(key) || {
+          name: policyName,
+          table: norm.table,
+          fullTable: norm.full,
+          command: 'ALL' as const,
+          roles: ['public'],
+          file: relFile,
+          line: stmt.startLine,
+        };
+
+        const toMatch = body.match(/\bTO\s+([a-zA-Z0-9_,\s]+?)(?=\s+(?:USING|WITH\s+CHECK)\b|$)/i);
+        if (toMatch) {
+          existing.roles = toMatch[1].split(',').map((r) => r.trim().toLowerCase()).filter(Boolean);
+        }
+        const newUsing = extractBalancedParenExpr(body, /\bUSING\b/i);
+        if (newUsing !== undefined) existing.usingExpr = newUsing;
+        const newWithCheck = extractBalancedParenExpr(body, /\bWITH\s+CHECK\b/i);
+        if (newWithCheck !== undefined) existing.withCheckExpr = newWithCheck;
+
+        existing.file = relFile;
+        existing.line = stmt.startLine;
+        activePolicies.set(key, existing);
+        continue;
+      }
+
+      // 8. CREATE [OR REPLACE] FUNCTION
+      const fnMatch = sql.match(
+        /^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)\s*\(/i
+      );
+      if (fnMatch) {
+        const normFn = normalizeSqlTableName(fnMatch[1]);
+        const outerAttr = sql.replace(/\$([A-Za-z0-9_]*)\$[\s\S]*?\$\1\$/g, ' ');
+        const isSecDefiner = /\bSECURITY\s+DEFINER\b/i.test(outerAttr);
+
+        if (isSecDefiner) {
+          secDefinerFunctions.set(normFn.full, {
+            name: normFn.full,
+            hasSearchPath: /\bSET\s+search_path\b/i.test(outerAttr),
+            file: relFile,
+            line: stmt.startLine,
+          });
+        } else {
+          secDefinerFunctions.delete(normFn.full);
+        }
+
+        if (/\bRETURNS\s+trigger\b/i.test(outerAttr)) {
+          if (
+            isSecDefiner &&
+            /\bauth\.uid\s*\(/i.test(sql) &&
+            /\bRAISE\s+EXCEPTION\b/i.test(sql) &&
+            !/\bcurrent_user\b/i.test(sql)
+          ) {
+            triggerSecDefinerAuthUidMap.set(normFn.full, { name: normFn.full, file: relFile, line: stmt.startLine });
+          } else {
+            triggerSecDefinerAuthUidMap.delete(normFn.full);
+          }
+
+          const doesSecondaryOps =
+            /INSERT\s+INTO\s+(?:public\.)?notifications|net\.http_post|http_post|send-push|send-notification/i.test(sql);
+          const hasExceptionHandler = /EXCEPTION\s+WHEN\s+OTHERS\s+THEN/i.test(sql);
+          if (doesSecondaryOps && !hasExceptionHandler) {
+            triggerSafetyMap.set(normFn.full, { name: normFn.full, file: relFile, line: stmt.startLine });
+          } else {
+            triggerSafetyMap.delete(normFn.full);
+          }
+        }
+
+        if (/^(?:add|credit|mint|grant|set)_[a-z0-9_]*(?:balance|kuas|wallet|role|admin|credits)$/i.test(normFn.table)) {
+          if (isSecDefiner) {
+            privilegedRpcMap.set(normFn.full, {
+              name: normFn.full,
+              hasInternalAuthCheck: /(?:\bauth\.uid\s*\(|\bis_admin\s*\(|\bcurrent_user\b|\bauth\.role\s*\()/i.test(sql),
+              file: relFile,
+              line: stmt.startLine,
+            });
+          } else {
+            privilegedRpcMap.delete(normFn.full);
+          }
+        }
+        continue;
+      }
+
+      // 8A. DROP FUNCTION
+      const dropFnMatch = sql.match(
+        /^DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+      );
+      if (dropFnMatch) {
+        const normFn = normalizeSqlTableName(dropFnMatch[1]);
+        secDefinerFunctions.delete(normFn.full);
+        triggerSafetyMap.delete(normFn.full);
+        triggerSecDefinerAuthUidMap.delete(normFn.full);
+        privilegedRpcMap.delete(normFn.full);
+        continue;
+      }
+
+      // 8B. REVOKE ON FUNCTION FROM PUBLIC
+      const revokeFnRegex =
+        /REVOKE\s+(?:ALL(?:\s+PRIVILEGES)?|EXECUTE)\s+ON\s+FUNCTION\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)\s*(?:\([^)]*\))?\s+FROM\s+([^;]+)/gi;
+      let revokeMatch: RegExpExecArray | null;
+      while ((revokeMatch = revokeFnRegex.exec(sql)) !== null) {
+        const normFn = normalizeSqlTableName(revokeMatch[1]);
+        if (/\bPUBLIC\b/i.test(revokeMatch[2])) {
+          revokedFromPublicSet.add(normFn.full);
+        }
+      }
+
+      // 9. ALTER FUNCTION ... SET search_path
+      const alterFnMatch = sql.match(
+        /^ALTER\s+FUNCTION\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)\s*\([\s\S]*\bSET\s+search_path\b/i
+      );
+      if (alterFnMatch) {
+        const normFn = normalizeSqlTableName(alterFnMatch[1]);
+        const existingFn = secDefinerFunctions.get(normFn.full);
+        if (existingFn) existingFn.hasSearchPath = true;
+        continue;
+      }
+
+      // 10. ALTER TABLE ... DROP COLUMN
+      const dropColRegex =
+        /ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)[\s\S]*?\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?("?[a-zA-Z0-9_]+"?)/gi;
+      let dropColMatch: RegExpExecArray | null;
+      while ((dropColMatch = dropColRegex.exec(sql)) !== null) {
+        const norm = normalizeSqlTableName(dropColMatch[1]);
+        const colName = dropColMatch[2].replace(/"/g, '').toLowerCase();
+        droppedColumns.set(`${norm.full}::${colName}`, {
+          table: norm.full,
+          column: colName,
+          file: relFile,
+          line: stmt.startLine,
+        });
+      }
+
+      // 11. PostgreSQL 42703 undefined_column regression scanner
+      if (droppedColumns.size > 0 && !/DROP\s+COLUMN/i.test(sql)) {
+        const sqlNoStrings = stripSqlSingleQuotedLiterals(sql);
+        const viewMatch = sqlNoStrings.match(
+          /^CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+        );
+        const viewFull = viewMatch ? normalizeSqlTableName(viewMatch[1]).full : null;
+        if (viewFull) {
+          for (const key of viewColumnRegressions.keys()) {
+            if (key.startsWith(`${viewFull}::`)) viewColumnRegressions.delete(key);
+          }
+        }
+
+        const sqlReservedAliases = new Set([
+          'set', 'where', 'on', 'as', 'left', 'right', 'inner', 'outer', 'full',
+          'cross', 'join', 'values', 'select', 'returning', 'order', 'group', 'limit',
+        ]);
+
+        for (const [colKey] of droppedColumns.entries()) {
+          const [tblFull, colName] = colKey.split('::');
+          const shortTbl = tblFull.replace('public.', '');
+          const touchesTable = new RegExp(
+            `(?:FROM|JOIN|INTO|UPDATE)\\s+(?:public\\.)?${shortTbl}\\b(?:\\s+(?:AS\\s+)?([a-zA-Z0-9_]+))?`,
+            'i'
+          ).exec(sqlNoStrings);
+          if (!touchesTable) continue;
+
+          const rawAlias = touchesTable[1]?.toLowerCase();
+          const alias = rawAlias && !sqlReservedAliases.has(rawAlias) ? rawAlias : null;
+
+          const qualifiedRefs = [
+            `(?:^|[^a-zA-Z0-9_.])${shortTbl}\\.${colName}\\b`,
+            ...(alias ? [`(?:^|[^a-zA-Z0-9_.])${alias}\\.${colName}\\b`] : []),
+            `INSERT\\s+INTO\\s+(?:public\\.)?${shortTbl}\\s*\\([^)]*\\b${colName}\\b`,
+            `UPDATE\\s+(?:public\\.)?${shortTbl}\\b[\\s\\S]{0,120}?\\bSET\\b[\\s\\S]{0,400}?\\b${colName}\\s*=`,
+          ];
+          if (new RegExp(qualifiedRefs.join('|'), 'i').test(sqlNoStrings)) {
+            const item: ColumnRegressionFinding = {
+              id: `db-column-regression-${colName}-${path.basename(relFile)}-${stmt.startLine}`,
+              file: relFile,
+              line: stmt.startLine,
+              table: tblFull,
+              column: colName,
+              snippet: sql.slice(0, 160).replace(/\s+/g, ' '),
+            };
+            if (viewFull) viewColumnRegressions.set(`${viewFull}::${colKey}`, item);
+            else columnRegressionFindings.push(item);
+          }
+        }
+      }
+    }
+  }
+
+  let rlsEnabledCount = 0;
+  let rlsMissingCount = 0;
+  let rlsDisabledCount = 0;
+
+  for (const tbl of tables.values()) {
+    if (tbl.rlsEnabled) {
+      rlsEnabledCount++;
+    } else if (tbl.rlsDisabledExplicitly) {
+      rlsDisabledCount++;
+      findings.push({
+        id: `rls-disabled-${tbl.table}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-862',
+        level: 'critical',
+        title: `[Supabase] RLS Dinonaktifkan pada Tabel '${tbl.full}'`,
+        detail: `Perintah DISABLE ROW LEVEL SECURITY pada ${tbl.disableFile || tbl.file}:${tbl.disableLine || tbl.line} membuat tabel terbuka tanpa isolasi baris.`,
+        file: tbl.disableFile || tbl.file,
+        line: tbl.disableLine || tbl.line,
+        remediation: `Aktifkan kembali RLS: ALTER TABLE ${tbl.full} ENABLE ROW LEVEL SECURITY;`,
+      });
+      hasCritical = true;
+      penalty += 35;
+    } else if (tbl.createdInMigration) {
+      rlsMissingCount++;
+      findings.push({
+        id: `rls-missing-${tbl.table}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-862',
+        level: 'critical',
+        title: `[Supabase] Tabel '${tbl.full}' Tidak Mengaktifkan RLS`,
+        detail: `CREATE TABLE pada ${tbl.file}:${tbl.line} tidak diikuti oleh ALTER TABLE ${tbl.full} ENABLE ROW LEVEL SECURITY.`,
+        file: tbl.file,
+        line: tbl.line,
+        remediation: `Tambahkan migrasi: ALTER TABLE ${tbl.full} ENABLE ROW LEVEL SECURITY; beserta policy berbasis auth.uid().`,
+      });
+      hasCritical = true;
+      penalty += 25;
+    }
+  }
+
+  let dangerousPolicyCount = 0;
+  for (const pol of activePolicies.values()) {
+    if (pol.roles.length > 0 && pol.roles.every((r) => r === 'service_role')) continue;
+    if (pol.fullTable.startsWith('storage.')) continue;
+
+    const usingAlwaysTrue = isAlwaysTrueExpr(pol.usingExpr);
+    const checkAlwaysTrue = isAlwaysTrueExpr(pol.withCheckExpr);
+    const hasFilter = hasOwnerOrAuthFilter(pol.usingExpr) || hasOwnerOrAuthFilter(pol.withCheckExpr);
+    const isPrivateTable = isSensitivePrivateTable(pol.table);
+
+    if ((usingAlwaysTrue || checkAlwaysTrue) && !hasFilter) {
+      const clauseLabel =
+        usingAlwaysTrue && checkAlwaysTrue
+          ? 'USING (true) & WITH CHECK (true)'
+          : usingAlwaysTrue
+          ? 'USING (true)'
+          : 'WITH CHECK (true)';
+
+      if (isPrivateTable || pol.command === 'ALL' || pol.command === 'UPDATE' || pol.command === 'DELETE') {
+        dangerousPolicyCount++;
+        findings.push({
+          id: `rls-dangerous-policy-${pol.table}-${pol.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          category: 'database-security',
+          provider: 'supabase',
+          cwe: 'CWE-284',
+          level: 'critical',
+          title: `[Supabase] Policy RLS Berbahaya (${pol.command}) pada Tabel '${pol.fullTable}'`,
+          detail: `Policy "${pol.name}" (${pol.file}:${pol.line}) menggunakan ${clauseLabel} untuk role [${pol.roles.join(', ')}] tanpa filter kepemilikan auth.uid() = user_id.`,
+          file: pol.file,
+          line: pol.line,
+          remediation: `Ganti policy permisif ini dengan isolasi pemilik USING (auth.uid() = user_id) / WITH CHECK (auth.uid() = user_id) atau batasi ke service_role.`,
+        });
+        hasCritical = true;
+        penalty += 25;
+      } else if (pol.command === 'INSERT') {
+        dangerousPolicyCount++;
+        const isAnon = pol.roles.includes('public') || pol.roles.includes('anon');
+        findings.push({
+          id: `rls-open-insert-${pol.table}-${pol.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          category: 'database-security',
+          provider: 'supabase',
+          cwe: 'CWE-284',
+          level: isAnon ? 'critical' : 'warning',
+          title: `[Supabase] Policy INSERT Terbuka (${clauseLabel}) pada '${pol.fullTable}'`,
+          detail: `Policy "${pol.name}" (${pol.file}:${pol.line}) mengizinkan INSERT tanpa validasi auth.uid() untuk role [${pol.roles.join(', ')}].`,
+          file: pol.file,
+          line: pol.line,
+          remediation: `Batasi INSERT agar memvalidasi auth.uid() = user_id atau alihkan mutasi ke RPC/Edge Function tervalidasi.`,
+        });
+        if (isAnon) {
+          hasCritical = true;
+          penalty += 20;
+        } else {
+          hasWarning = true;
+          penalty += 10;
+        }
+      }
+    }
+  }
+
+  for (const fn of secDefinerFunctions.values()) {
+    if (!fn.hasSearchPath) {
+      findings.push({
+        id: `db-sec-definer-search-path-${fn.name.replace(/[^a-z0-9]+/gi, '-')}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-426',
+        level: 'warning',
+        title: `[Supabase] Fungsi SECURITY DEFINER '${fn.name}' Tanpa SET search_path`,
+        detail: `Fungsi pada ${fn.file}:${fn.line} menggunakan SECURITY DEFINER tanpa mengunci SET search_path = public, pg_temp.`,
+        file: fn.file,
+        line: fn.line,
+        remediation: `Tambahkan \`SET search_path = public, pg_temp\` pada definisi fungsi ${fn.name}.`,
+      });
+      hasWarning = true;
+      penalty += 5;
+    }
+  }
+
+  for (const trap of triggerSecDefinerAuthUidMap.values()) {
+    findings.push({
+      id: `db-trigger-sec-definer-auth-uid-${trap.name.replace(/[^a-z0-9]+/gi, '-')}`,
+      category: 'database-security',
+      provider: 'supabase',
+      cwe: 'CWE-269',
+      level: 'warning',
+      title: `[Supabase] Trigger '${trap.name}' SECURITY DEFINER Memakai auth.uid() Tanpa Cek current_user`,
+      detail: `Trigger pada ${trap.file}:${trap.line} memakai SECURITY DEFINER sambil memblokir mutasi berdasar auth.uid(), berisiko memblokir RPC sah.`,
+      file: trap.file,
+      line: trap.line,
+      remediation: `Ubah trigger menjadi \`SECURITY INVOKER\` dan periksa \`current_user IN ('authenticated', 'anon')\`.`,
+    });
+    hasWarning = true;
+    penalty += 10;
+  }
+
+  let unrevokedRpcCount = 0;
+  for (const rpc of privilegedRpcMap.values()) {
+    if (!rpc.hasInternalAuthCheck && !revokedFromPublicSet.has(rpc.name)) {
+      unrevokedRpcCount++;
+      findings.push({
+        id: `db-rpc-unrevoked-privileged-${rpc.name.replace(/[^a-z0-9]+/gi, '-')}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-269',
+        level: 'critical',
+        title: `[Supabase] RPC Istimewa SECURITY DEFINER '${rpc.name}' Belum Di-REVOKE dari PUBLIC`,
+        detail: `Fungsi '${rpc.name}' pada ${rpc.file}:${rpc.line} tidak memiliki REVOKE EXECUTE FROM PUBLIC maupun cek auth.uid/is_admin.`,
+        file: rpc.file,
+        line: rpc.line,
+        remediation: `Jalankan \`REVOKE ALL ON FUNCTION ${rpc.name}(...) FROM PUBLIC, anon, authenticated; GRANT EXECUTE ON FUNCTION ${rpc.name}(...) TO service_role;\`.`,
+      });
+      hasCritical = true;
+      penalty += 35;
+    }
+  }
+
+  const allColumnRegressions = [...columnRegressionFindings, ...viewColumnRegressions.values()];
+  for (const cr of allColumnRegressions) {
+    findings.push({
+      id: cr.id,
+      category: 'database-security',
+      provider: 'supabase',
+      level: 'critical',
+      title: `[Supabase] Error 42703: Referensi Kolom Terhapus ('${cr.table}.${cr.column}')`,
+      detail: `Migrasi ${cr.file}:${cr.line} mereferensikan kolom terhapus '${cr.column}' pada '${cr.table}'.\nKutipan SQL: ${cr.snippet}`,
+      file: cr.file,
+      line: cr.line,
+      remediation: `Ganti referensi kolom '${cr.column}' dengan kolom yang masih aktif.`,
+    });
+    hasCritical = true;
+    penalty += 35;
+  }
+
+  for (const tf of triggerSafetyMap.values()) {
+    findings.push({
+      id: `db-trigger-unhandled-rollback-${tf.name.replace(/[^a-z0-9]+/gi, '-')}-${tf.line}`,
+      category: 'database-security',
+      provider: 'supabase',
+      level: 'warning',
+      title: `[Supabase] Trigger '${tf.name}' Berisiko Menggagalkan Transaksi Utama`,
+      detail: `Trigger pada ${tf.file}:${tf.line} melakukan operasi notifikasi/HTTP tanpa \`EXCEPTION WHEN OTHERS THEN\`.`,
+      file: tf.file,
+      line: tf.line,
+      remediation: `Bungkus operasi sampingan dalam blok \`BEGIN ... EXCEPTION WHEN OTHERS THEN RAISE WARNING ...; END;\`.`,
+    });
+    hasWarning = true;
+    penalty += 10;
+  }
+
+  // Dynamic frontend check for any columns explicitly dropped in migrations
+  if (droppedColumns.size > 0) {
+    const srcDir = path.join(targetDir, 'src');
+    if (fs.existsSync(srcDir)) {
+      const srcFiles = walkFiles(srcDir, new Set(['.ts', '.tsx', '.js', '.jsx']), DEFAULT_EXCLUDE_DIRS);
+      for (const sf of srcFiles) {
+        const srcContent = readFileSafe(sf);
+        if (!srcContent) continue;
+        const relSrc = path.relative(targetDir, sf);
+        for (const dropped of droppedColumns.values()) {
+          const shortTbl = dropped.table.replace(/^public\./, '');
+          const qRegex = new RegExp(
+            `\\.from\\(\\s*['"]${shortTbl}['"](?:\\s+as\\s+[a-zA-Z0-9_]+)?\\s*\\)(?:[\\s\\S]{0,350}?)\\.(select|insert|update|upsert)\\(\\s*(?:['"\`]([^'"\`]+)['"\`]|\\{([\\s\\S]*?)\\})`,
+            'g'
+          );
+          let m: RegExpExecArray | null;
+          while ((m = qRegex.exec(srcContent)) !== null) {
+            const method = m[1];
+            const payload = (m[2] || m[3] || '').toLowerCase();
+            if (new RegExp(`\\b${dropped.column}\\b`).test(payload)) {
+              const line = getLineNumber(srcContent, m.index);
+              findings.push({
+                id: `client-dropped-column-${shortTbl}-${dropped.column}-${path.basename(relSrc)}-${line}`,
+                category: 'database-security',
+                provider: 'supabase',
+                level: 'critical',
+                title: `[Supabase] Query Client Memanggil Kolom Terhapus ('${shortTbl}.${dropped.column}')`,
+                detail: `${relSrc}:${line} mengeksekusi .from('${shortTbl}').${method}(...) dengan kolom '${dropped.column}' yang sudah di-DROP di ${dropped.file}:${dropped.line}.`,
+                file: relSrc,
+                line,
+                remediation: `Hapus referensi kolom '${dropped.column}' dari kueri/mutasi client.`,
+              });
+              hasCritical = true;
+              penalty += 30;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    rlsDisabledCount === 0 &&
+    rlsMissingCount === 0 &&
+    dangerousPolicyCount === 0 &&
+    unrevokedRpcCount === 0 &&
+    allColumnRegressions.length === 0
+  ) {
+    findings.push({
+      id: 'supabase-rls-clean',
+      category: 'database-security',
+      provider: 'supabase',
+      level: 'info',
+      title: '[Supabase] Cakupan Row-Level Security Memenuhi Standar',
+      detail: `Terverifikasi ${sqlFiles.length} berkas migrasi SQL. Seluruh ${rlsEnabledCount} tabel aktif mengaktifkan RLS tanpa policy permisif berbahaya.`,
+    });
+  }
+
+  return { provider: 'supabase', findings, penalty, hasCritical, hasWarning };
+}

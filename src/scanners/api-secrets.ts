@@ -1,0 +1,1018 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import type {
+  SecurityFinding,
+  SecurityPillarResult,
+  SecurityStatus,
+  StackProfile,
+} from '../types.js';
+import {
+  CODE_EXTS,
+  DEFAULT_EXCLUDE_DIRS,
+  clampScore,
+  getLineNumber,
+  isLocalOrPrivateHost,
+  isTestOrFixtureFile,
+  parseDisabledJwtEdgeFunctions,
+  parseEnvFile,
+  readFileSafe,
+  validateSupabaseJwt,
+  walkFiles,
+} from '../utils.js';
+
+const execAsync = promisify(exec);
+
+interface SecretPattern {
+  id: string;
+  name: string;
+  provider: string;
+  cwe: string;
+  regex: RegExp;
+  level: 'critical' | 'warning';
+  remediation: string;
+}
+
+const HARDCODED_SECRET_PATTERNS: SecretPattern[] = [
+  {
+    id: 'postgres-uri',
+    name: 'PostgreSQL Connection String dengan Kredensial',
+    provider: 'postgresql',
+    cwe: 'CWE-798',
+    regex: /postgres(?:ql)?:\/\/[^:\s'"`${}]+:[^@\s'"`${}]+@[^\s'"`]+/gi,
+    level: 'critical',
+    remediation: 'Hapus URI PostgreSQL berpassword dari source code dan gunakan environment variable server (DATABASE_URL).',
+  },
+  {
+    id: 'mongodb-uri',
+    name: 'MongoDB Connection String dengan Kredensial',
+    provider: 'mongodb',
+    cwe: 'CWE-798',
+    regex: /mongodb(?:\+srv)?:\/\/[^:\s'"`${}]+:[^@\s'"`${}]+@[^\s'"`]+/gi,
+    level: 'critical',
+    remediation: 'Hapus URI MongoDB Atlas/Server dari kode dan muat melalui environment variable MONGODB_URI.',
+  },
+  {
+    id: 'mysql-uri',
+    name: 'MySQL / MariaDB Connection String dengan Kredensial',
+    provider: 'mysql',
+    cwe: 'CWE-798',
+    regex: /mysql2?:\/\/[^:\s'"`${}]+:[^@\s'"`${}]+@[^\s'"`]+/gi,
+    level: 'critical',
+    remediation: 'Simpan kredensial MySQL pada secret environment variable, bukan hardcoded di source code.',
+  },
+  {
+    id: 'redis-uri',
+    name: 'Redis Connection String dengan Password',
+    provider: 'redis',
+    cwe: 'CWE-798',
+    regex: /rediss?:\/\/[^:\s'"`${}]*:[^@\s'"`${}]+@[^\s'"`]+/gi,
+    level: 'critical',
+    remediation: 'Hapus password Redis dari source code dan gunakan environment variable REDIS_URL.',
+  },
+  {
+    id: 'aws-access-key',
+    name: 'AWS Access Key ID (AKIA...)',
+    provider: 'aws',
+    cwe: 'CWE-798',
+    regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+    level: 'critical',
+    remediation: 'Segera revoke AWS Access Key di IAM Console dan gunakan IAM Role / OIDC / Secrets Manager.',
+  },
+  {
+    id: 'private-key',
+    name: 'Private RSA/EC/OpenSSH/PGP Key',
+    provider: 'crypto',
+    cwe: 'CWE-321',
+    regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----(?:\\n|\r?\n)[A-Za-z0-9+/=]{12,}/g,
+    level: 'critical',
+    remediation: 'Hapus private key dari repositori, rotasi sertifikat/key, dan muat dari Secret Manager.',
+  },
+  {
+    id: 'github-token',
+    name: 'GitHub Personal Access Token',
+    provider: 'github',
+    cwe: 'CWE-798',
+    regex: /\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|gho_[A-Za-z0-9]{36})\b/g,
+    level: 'critical',
+    remediation: 'Revoke GitHub token segera di GitHub Settings > Developer Settings dan gunakan GitHub Actions Secrets.',
+  },
+  {
+    id: 'cloudflare-api-key',
+    name: 'Cloudflare Global API Key / Token Hardcoded',
+    provider: 'cloudflare',
+    cwe: 'CWE-798',
+    regex: /CLOUDFLARE_(?:API_KEY|API_TOKEN)\s*[:=]\s*['"][A-Za-z0-9_\-]{32,}['"]/gi,
+    level: 'critical',
+    remediation: 'Gunakan Scoped Cloudflare API Token melalui Wrangler/CI secrets, jangan di-hardcode.',
+  },
+  {
+    id: 'midtrans-server-key',
+    name: 'Midtrans Server Key Hardcoded',
+    provider: 'midtrans',
+    cwe: 'CWE-798',
+    regex: /(?:SB-Mid-server-|Mid-server-)[A-Za-z0-9_\-]{12,}/g,
+    level: 'critical',
+    remediation: 'Pindahkan Midtrans Server Key ke secret backend/worker. Hanya expose Client Key ke browser.',
+  },
+  {
+    id: 'stripe-secret-key',
+    name: 'Stripe Secret / Restricted Key',
+    provider: 'stripe',
+    cwe: 'CWE-798',
+    regex: /\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}\b/g,
+    level: 'critical',
+    remediation: 'Rotasi Stripe key dan simpan hanya di environment backend; gunakan publishable key (pk_...) di frontend.',
+  },
+  {
+    id: 'xendit-secret-key',
+    name: 'Xendit Secret API Key',
+    provider: 'xendit',
+    cwe: 'CWE-798',
+    regex: /\bxnd_(?:production|development)_[A-Za-z0-9]{24,}\b/g,
+    level: 'critical',
+    remediation: 'Simpan Xendit Secret Key di server environment variable dan rotasi key yang terlanjur terekspos.',
+  },
+  {
+    id: 'openai-key',
+    name: 'OpenAI Secret API Key',
+    provider: 'openai',
+    cwe: 'CWE-798',
+    regex: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{40,}\b/g,
+    level: 'critical',
+    remediation: 'Revoke OpenAI API Key dan simpan di backend gateway/environment variable.',
+  },
+  {
+    id: 'anthropic-key',
+    name: 'Anthropic Claude API Key',
+    provider: 'anthropic',
+    cwe: 'CWE-798',
+    regex: /\bsk-ant-api03-[A-Za-z0-9_\-]{40,}\b/g,
+    level: 'critical',
+    remediation: 'Revoke Anthropic API Key dan muat melalui environment backend.',
+  },
+  {
+    id: 'groq-key',
+    name: 'Groq API Key',
+    provider: 'groq',
+    cwe: 'CWE-798',
+    regex: /\bgsk_[A-Za-z0-9]{40,}\b/g,
+    level: 'critical',
+    remediation: 'Pindahkan Groq API Key ke environment backend dan lakukan rotasi.',
+  },
+  {
+    id: 'sendgrid-key',
+    name: 'SendGrid API Key',
+    provider: 'sendgrid',
+    cwe: 'CWE-798',
+    regex: /\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{30,}\b/g,
+    level: 'critical',
+    remediation: 'Rotasi SendGrid API Key dan simpan di secret environment server.',
+  },
+  {
+    id: 'slack-token',
+    name: 'Slack Bot/User/App Token',
+    provider: 'slack',
+    cwe: 'CWE-798',
+    regex: /\bxox[baprs]-[0-9]{10,}-[0-9A-Za-z-]{16,}\b/g,
+    level: 'critical',
+    remediation: 'Revoke token Slack dan muat melalui secret environment server.',
+  },
+  {
+    id: 'discord-webhook',
+    name: 'Discord Webhook URL Hardcoded',
+    provider: 'discord',
+    cwe: 'CWE-798',
+    regex: /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_\-]{30,}/g,
+    level: 'warning',
+    remediation: 'Pindahkan Discord Webhook URL ke environment variable agar tidak disalahgunakan untuk spam.',
+  },
+];
+
+const PUBLIC_ENV_PREFIX_REGEX = /^(?:VITE_|NEXT_PUBLIC_|NUXT_PUBLIC_|PUBLIC_|EXPO_PUBLIC_|REACT_APP_)/;
+const SENSITIVE_ENV_KEY_REGEX =
+  /(?:SERVICE_ROLE|SERVER_KEY|SECRET_KEY|PRIVATE_KEY|DATABASE_URL|MONGODB_URI|MONGO_URI|POSTGRES_URL|MYSQL_URL|REDIS_URL|DB_PASSWORD|ADMIN_SECRET|JWT_SECRET|AWS_SECRET|CLOUDFLARE_API_TOKEN|ENCRYPTION_KEY|WEBHOOK_SECRET)/i;
+
+function isLikelyClientFile(relFile: string, stack: StackProfile): boolean {
+  const norm = relFile.replace(/\\/g, '/').toLowerCase();
+  if (
+    /^(?:server|api|backend|worker|cloudflare-worker|functions|supabase\/functions|prisma|scripts|migrations)\//.test(norm) ||
+    /\/(?:api|server|actions)\//.test(norm) ||
+    /\.server\.[a-z]+$/.test(norm) ||
+    /route\.[tj]sx?$/.test(norm)
+  ) {
+    return false;
+  }
+  if (
+    /^(?:public|client\/src|web\/src|frontend\/src|components|pages|app)\//.test(norm) ||
+    norm.endsWith('.tsx') ||
+    norm.endsWith('.jsx') ||
+    norm.endsWith('.vue') ||
+    norm.endsWith('.svelte') ||
+    norm.endsWith('.html')
+  ) {
+    return true;
+  }
+  const hasFrontendFw = stack.frameworks.some((f) =>
+    ['vite', 'nextjs', 'nuxt', 'astro', 'sveltekit', 'remix', 'tanstack-start', 'lovable'].includes(f)
+  );
+  const hasBackendOnly =
+    !hasFrontendFw && stack.frameworks.some((f) => ['express', 'fastify', 'hono', 'nestjs', 'node'].includes(f));
+  if (hasBackendOnly) return false;
+  return norm.startsWith('src/');
+}
+
+export async function auditApiSecrets(
+  targetDir: string,
+  stack: StackProfile
+): Promise<SecurityPillarResult> {
+  const startTime = Date.now();
+  const findings: SecurityFinding[] = [];
+  let score = 100;
+  let status: SecurityStatus = 'passed';
+
+  const markCritical = (penalty = 30) => {
+    status = 'failed';
+    score = Math.min(score, 100 - penalty);
+  };
+
+  const markWarning = (penalty = 15) => {
+    if (status === 'passed') status = 'warning';
+    score = Math.min(score, 100 - penalty);
+  };
+
+  const reportedFindingsSet = new Set<string>();
+  const pushUniqueFinding = (finding: SecurityFinding) => {
+    const dedupKey = `${finding.id}::${finding.file || ''}::${finding.line || 0}`;
+    if (reportedFindingsSet.has(dedupKey)) return;
+    reportedFindingsSet.add(dedupKey);
+    findings.push(finding);
+  };
+
+  const prodDomain = stack.productionTarget;
+  const scanExts = new Set([...CODE_EXTS, '.html', '.json', '.jsonc', '.toml', '.yaml', '.yml']);
+  const allProjectFiles = walkFiles(targetDir, scanExts, DEFAULT_EXCLUDE_DIRS, false);
+
+  const jwtFinderRegex = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  let scannedFilesCount = 0;
+
+  for (const filePath of allProjectFiles) {
+    const relFile = path.relative(targetDir, filePath);
+    const base = path.basename(filePath).toLowerCase();
+    if (base === 'package-lock.json' || base === 'pnpm-lock.yaml' || base === 'yarn.lock' || base === 'bun.lock') {
+      continue;
+    }
+    if (isTestOrFixtureFile(relFile)) continue;
+
+    const content = readFileSafe(filePath, 1024 * 1024);
+    if (!content) continue;
+    scannedFilesCount++;
+
+    const isClient = isLikelyClientFile(relFile, stack);
+    const isCodeFile = CODE_EXTS.has(path.extname(filePath).toLowerCase()) || filePath.endsWith('.html');
+
+    // 1. Universal Hardcoded Secret Patterns
+    for (const pat of HARDCODED_SECRET_PATTERNS) {
+      pat.regex.lastIndex = 0;
+      const m = pat.regex.exec(content);
+      if (m) {
+        // Ignore obvious template placeholders inside connection URIs
+        if (/(?:<password>|your[-_]|placeholder|example\.com|changeme)/i.test(m[0])) continue;
+        const line = getLineNumber(content, m.index);
+        pushUniqueFinding({
+          id: `secret-${pat.id}-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: pat.provider,
+          cwe: pat.cwe,
+          level: pat.level,
+          title: `Bocoran Kredensial Hardcoded: ${pat.name}`,
+          detail: `Terdeteksi kredensial sensitif tertanam di ${relFile}:${line}.`,
+          file: relFile,
+          line,
+          remediation: pat.remediation,
+        });
+        if (pat.level === 'critical') markCritical(70);
+        else markWarning(20);
+      }
+    }
+
+    // 2. Supabase Service Role & Expired JWT checks
+    if (isClient) {
+      const clientSecretRefRegex =
+        /(?:(?:import\.meta\.env\.|process\.env\.|\benv\.|Deno\.env\.get\s*\(\s*['"]|\[\s*['"])(?:VITE_|NEXT_PUBLIC_|NUXT_PUBLIC_|PUBLIC_|REACT_APP_)?(?:SUPABASE_SERVICE_ROLE_KEY|DATABASE_URL|MONGODB_URI|REDIS_URL|AWS_SECRET_ACCESS_KEY|FIREBASE_PRIVATE_KEY)\b)/g;
+      const srMatch = clientSecretRefRegex.exec(content);
+      if (srMatch) {
+        const line = getLineNumber(content, srMatch.index);
+        pushUniqueFinding({
+          id: `client-server-secret-ref-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'client-bundle',
+          cwe: 'CWE-200',
+          level: 'critical',
+          title: 'Referensi Secret Server/Database di Kode Client Frontend',
+          detail: `Terdeteksi referensi variabel rahasia server pada kode browser ${relFile}:${line} (${srMatch[0]}).`,
+          file: relFile,
+          line,
+          remediation:
+            'Hapus kredensial server/database dari kode frontend dan pindahkan operasi istimewa ke API Backend / Edge Function / Worker.',
+        });
+        markCritical(70);
+      }
+    }
+
+    jwtFinderRegex.lastIndex = 0;
+    let jwtMatch: RegExpExecArray | null;
+    while ((jwtMatch = jwtFinderRegex.exec(content)) !== null) {
+      const validation = validateSupabaseJwt(jwtMatch[0]);
+      const line = getLineNumber(content, jwtMatch.index);
+      if (validation.isValidJwt && validation.role === 'service_role') {
+        pushUniqueFinding({
+          id: `hardcoded-service-role-jwt-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'supabase',
+          cwe: 'CWE-798',
+          level: 'critical',
+          title: isClient
+            ? 'Kebocoran Token JWT Supabase Service Role di Kode Client'
+            : 'Supabase Service Role JWT Hardcoded di Source Code',
+          detail: `Ditemukan JWT dengan claim role="service_role" tertanam langsung di ${relFile}:${line}.`,
+          file: relFile,
+          line,
+          remediation: 'Segera rotasi Service Role Key di dashboard Supabase dan muat hanya dari secret environment server.',
+        });
+        markCritical(75);
+      } else if (isClient && validation.isValidJwt && validation.isIssuerSupabase && validation.isExpired) {
+        pushUniqueFinding({
+          id: `client-expired-jwt-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'supabase',
+          cwe: 'CWE-613',
+          level: 'critical',
+          title: 'Token Supabase Hardcoded Kedaluwarsa di Kode Client',
+          detail: `JWT Supabase di ${relFile}:${line} sudah kedaluwarsa sejak ${validation.expDateIso}.`,
+          file: relFile,
+          line,
+          remediation: 'Ganti token hardcoded dengan environment variable Anon Key yang aktif.',
+        });
+        markCritical(60);
+      }
+    }
+
+    // 3. Payment sandbox keys in client code when production target exists
+    if (isClient && prodDomain) {
+      const sbClientMatch = content.match(/SB-Mid-client-[A-Za-z0-9_\-]{10,}/);
+      if (sbClientMatch && sbClientMatch.index !== undefined) {
+        const line = getLineNumber(content, sbClientMatch.index);
+        pushUniqueFinding({
+          id: `client-midtrans-sandbox-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'midtrans',
+          level: 'warning',
+          title: 'Midtrans Sandbox Client Key (SB-) Ditemukan di Kode Client',
+          detail: `Key sandbox ditemukan di ${relFile}:${line} padahal proyek menargetkan produksi (${prodDomain}).`,
+          file: relFile,
+          line,
+          remediation: 'Gunakan Client Key produksi melalui environment variable produksi.',
+        });
+        markWarning(20);
+      }
+      const stripeTestPkMatch = content.match(/\bpk_test_[0-9a-zA-Z]{20,}/);
+      if (stripeTestPkMatch && stripeTestPkMatch.index !== undefined) {
+        const line = getLineNumber(content, stripeTestPkMatch.index);
+        pushUniqueFinding({
+          id: `client-stripe-sandbox-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'stripe',
+          level: 'warning',
+          title: 'Stripe Test Publishable Key (pk_test_) Ditemukan di Kode Client',
+          detail: `Key testing Stripe ditemukan di ${relFile}:${line} pada proyek dengan target produksi (${prodDomain}).`,
+          file: relFile,
+          line,
+          remediation: 'Gunakan pk_live_... melalui environment variable produksi.',
+        });
+        markWarning(20);
+      }
+    }
+
+    // 4. Universal Web, Auth & Crypto SAST checks (code files only)
+    if (isCodeFile) {
+      // 4A. NODE_TLS_REJECT_UNAUTHORIZED = '0'
+      const tlsOff =
+        /(?:process\.env\.NODE_TLS_REJECT_UNAUTHORIZED|process\.env\[['"]NODE_TLS_REJECT_UNAUTHORIZED['"]\])\s*=\s*['"`]?0['"`]?/g.exec(
+          content
+        );
+      if (tlsOff) {
+        const line = getLineNumber(content, tlsOff.index);
+        pushUniqueFinding({
+          id: `web-tls-verification-disabled-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-295',
+          level: 'critical',
+          title: 'Verifikasi Sertifikat TLS Global Dimatikan (NODE_TLS_REJECT_UNAUTHORIZED=0)',
+          detail: `${relFile}:${line} menonaktifkan validasi sertifikat HTTPS untuk seluruh proses Node.js, membuka celah Man-in-the-Middle.`,
+          file: relFile,
+          line,
+          remediation: 'Hapus `NODE_TLS_REJECT_UNAUTHORIZED=0` dan gunakan CA certificate valid (`NODE_EXTRA_CA_CERTS`).',
+        });
+        markCritical(60);
+      }
+
+      // 4B. Hardcoded JWT signing secret
+      const jwtHardcodedSecret =
+        /\bjwt\.(?:sign|verify)\s*\([^,\n]+,\s*['"`]([A-Za-z0-9!@#$%^&*_\-]{4,})['"`]/g.exec(content);
+      if (jwtHardcodedSecret) {
+        const line = getLineNumber(content, jwtHardcodedSecret.index);
+        pushUniqueFinding({
+          id: `auth-jwt-hardcoded-secret-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-798',
+          level: 'critical',
+          title: 'JWT Secret Hardcoded di jwt.sign() / jwt.verify()',
+          detail: `${relFile}:${line} menggunakan string literal statis sebagai kunci signing/verifikasi JWT. Penyerang yang melihat kode dapat memalsukan token admin.`,
+          file: relFile,
+          line,
+          remediation: 'Muat secret dari `process.env.JWT_SECRET` (minimal 256-bit acak) dan gagal-cepat (fail-fast) jika env kosong.',
+        });
+        markCritical(70);
+      }
+
+      // 4C. jwt.decode() used without jwt.verify() in same file
+      if (/\bjwt\.decode\s*\(/.test(content) && !/\bjwt\.verify\s*\(/.test(content)) {
+        const idx = content.search(/\bjwt\.decode\s*\(/);
+        const line = getLineNumber(content, idx);
+        pushUniqueFinding({
+          id: `auth-jwt-decode-unverified-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-347',
+          level: 'warning',
+          title: 'Penggunaan jwt.decode() Tanpa jwt.verify() (Signature Tidak Diverifikasi)',
+          detail: `${relFile}:${line} men-decode payload JWT tanpa memverifikasi tanda tangan kriptografisnya. Penyerang dapat memalsukan claim user/role.`,
+          file: relFile,
+          line,
+          remediation: 'Gunakan `jwt.verify(token, secretOrPublicKey, { algorithms: [...] })` untuk autentikasi dan otorisasi.',
+        });
+        markWarning(20);
+      }
+
+      // 4D. CORS wildcard '*' combined with credentials: true
+      const corsWildcardCreds =
+        /(?:origin\s*:\s*(?:['"`]\*['"`]|true)[\s\S]{0,160}?credentials\s*:\s*true|credentials\s*:\s*true[\s\S]{0,160}?origin\s*:\s*(?:['"`]\*['"`]|true)|Access-Control-Allow-Origin['"`]?\s*[:=,]\s*['"`]\*['"`][\s\S]{0,180}?Access-Control-Allow-Credentials['"`]?\s*[:=,]\s*['"`]true['"`])/i.exec(
+          content
+        );
+      if (corsWildcardCreds) {
+        const line = getLineNumber(content, corsWildcardCreds.index);
+        pushUniqueFinding({
+          id: `web-cors-wildcard-credentials-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-942',
+          level: 'critical',
+          title: 'Konfigurasi CORS Berbahaya: Wildcard Origin (*) dengan Credentials Aktif',
+          detail: `${relFile}:${line} mengizinkan semua origin sekaligus mengaktifkan \`credentials: true\`, membuka celah pencurian data lintas situs (cross-origin credential theft).`,
+          file: relFile,
+          line,
+          remediation: 'Tentukan allowlist domain origin secara eksplisit (`origin: ["https://app.domainanda.com"]`).',
+        });
+        markCritical(55);
+      }
+
+      // 4E. Dangerous eval() / new Function()
+      const evalMatch =
+        /(?:(?<![.\w`'"])eval\s*\(\s*(?!['"`\s)])|(?<![`'"])new\s+Function\s*\(\s*[^)'"`\s])/g.exec(content);
+      if (evalMatch) {
+        const line = getLineNumber(content, evalMatch.index);
+        pushUniqueFinding({
+          id: `web-dangerous-eval-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-95',
+          level: 'warning',
+          title: 'Eksekusi Kode Dinamis Berbahaya (`eval` / `new Function`)',
+          detail: `${relFile}:${line} memanggil \`eval()\` atau \`new Function()\`, berisiko Remote Code Execution / XSS jika menerima input eksternal.`,
+          file: relFile,
+          line,
+          remediation: 'Ganti dengan parser aman (`JSON.parse`, lookup map, atau AST evaluator terbatas).',
+        });
+        markWarning(15);
+      }
+
+      // 4F. XSS sinks without DOMPurify / sanitizer in file
+      const xssMatch = /(?:dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:|\bv-html\s*=)/g.exec(content);
+      if (xssMatch && !/(?:DOMPurify|sanitizeHtml|sanitize\(|xss\()/i.test(content)) {
+        const line = getLineNumber(content, xssMatch.index);
+        pushUniqueFinding({
+          id: `web-xss-unsanitized-html-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-79',
+          level: 'warning',
+          title: 'Potensi XSS: Render HTML Mentah Tanpa Sanitasi (DOMPurify)',
+          detail: `${relFile}:${line} merender HTML mentah (${xssMatch[0].slice(0, 30)}...) tanpa terdeteksi fungsi sanitasi di berkas tersebut.`,
+          file: relFile,
+          line,
+          remediation: 'Sanitasi HTML dengan `DOMPurify.sanitize(html)` sebelum merender, atau hindari render HTML mentah.',
+        });
+        markWarning(15);
+      }
+    }
+  }
+
+  // 5. Supabase Webhook Edge Functions verify_jwt check
+  const supabaseConfigToml = path.join(targetDir, 'supabase', 'config.toml');
+  const supabaseFunctionsDir = path.join(targetDir, 'supabase', 'functions');
+  if (fs.existsSync(supabaseConfigToml) && fs.existsSync(supabaseFunctionsDir)) {
+    const tomlContent = readFileSafe(supabaseConfigToml);
+    if (tomlContent) {
+      const disabledJwtSet = parseDisabledJwtEdgeFunctions(tomlContent);
+      try {
+        const fnDirs = fs.readdirSync(supabaseFunctionsDir, { withFileTypes: true });
+        for (const entry of fnDirs) {
+          if (!entry.isDirectory() || !/-webhook$/i.test(entry.name)) continue;
+          if (!fs.existsSync(path.join(supabaseFunctionsDir, entry.name, 'index.ts'))) continue;
+          if (!disabledJwtSet.has(entry.name)) {
+            pushUniqueFinding({
+              id: `edge-webhook-missing-verify-jwt-false-${entry.name}`,
+              category: 'api-secrets',
+              provider: 'supabase',
+              level: 'warning',
+              title: `[Supabase] Webhook Edge Function '${entry.name}' Belum Mematikan verify_jwt`,
+              detail: `Webhook ${entry.name} tidak terdaftar dengan \`verify_jwt = false\` di supabase/config.toml sehingga gateway dapat menolak payload webhook (401).`,
+              file: 'supabase/config.toml',
+              remediation: `Tambahkan \`[functions.${entry.name}]\` dengan \`verify_jwt = false\` di supabase/config.toml dan verifikasi HMAC signature di handler.`,
+            });
+            markWarning(15);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 6. .env* Git-Tracking & Credential Audit
+  const envFilesToScan = ['.env', '.env.local', '.env.production', '.env.staging', '.env.development'];
+  try {
+    const gitTracked = await execAsync(`git ls-files ${envFilesToScan.join(' ')}`, { cwd: targetDir, timeout: 3000 });
+    if (gitTracked.stdout && gitTracked.stdout.trim().length > 0) {
+      const trackedList = gitTracked.stdout.trim().split(/\r?\n/).filter(Boolean);
+      for (const trackedEnv of trackedList) {
+        const fullTrackedPath = path.join(targetDir, trackedEnv);
+        let containsNonPublicSecrets = false;
+        const trackedContent = readFileSafe(fullTrackedPath);
+        if (trackedContent) {
+          const entries = parseEnvFile(trackedContent);
+          containsNonPublicSecrets = entries.some(
+            (e) => !PUBLIC_ENV_PREFIX_REGEX.test(e.key) || SENSITIVE_ENV_KEY_REGEX.test(e.key)
+          );
+        }
+        if (trackedEnv === '.env' || trackedEnv === '.env.local' || containsNonPublicSecrets) {
+          pushUniqueFinding({
+            id: `secret-env-git-tracked-${trackedEnv}`,
+            category: 'api-secrets',
+            provider: 'env',
+            cwe: 'CWE-312',
+            level: 'critical',
+            title: `Berkas Rahasia ${trackedEnv} Terlacak di Git Repository`,
+            detail: `Berkas ${trackedEnv} berisiko membocorkan rahasia/kredensial database ke riwayat Git.`,
+            file: trackedEnv,
+            remediation: `Jalankan \`git rm --cached ${trackedEnv}\`, tambahkan ke \`.gitignore\`, dan rotasi secret yang sudah ter-commit.`,
+          });
+          markCritical(65);
+        }
+      }
+    }
+  } catch {
+    // not a git repo
+  }
+
+  const hasSupabaseAnonAnywhere = envFilesToScan.some((f) => {
+    const content = readFileSafe(path.join(targetDir, f));
+    if (!content) return false;
+    return parseEnvFile(content).some(
+      (e) => /(?:VITE_|NEXT_PUBLIC_|PUBLIC_)?SUPABASE_ANON_KEY$/.test(e.key) && e.value.trim().length > 0
+    );
+  });
+
+  for (const envF of envFilesToScan) {
+    const envContent = readFileSafe(path.join(targetDir, envF));
+    if (!envContent) continue;
+
+    const entries = parseEnvFile(envContent);
+    const isDevOnlyEnv = envF === '.env.development';
+    const isStrictProdEnv =
+      envF === '.env.production' || envF === '.env.staging' || (envF === '.env' && Boolean(prodDomain));
+
+    // Supabase URL & Anon Key validation (supports VITE_, NEXT_PUBLIC_, PUBLIC_, plain)
+    const urlEntry = entries.find((e) => /^(?:VITE_|NEXT_PUBLIC_|NUXT_PUBLIC_|PUBLIC_)?SUPABASE_URL$/.test(e.key));
+    const anonEntry = entries.find((e) =>
+      /^(?:VITE_|NEXT_PUBLIC_|NUXT_PUBLIC_|PUBLIC_)?SUPABASE_ANON_KEY$/.test(e.key)
+    );
+    let parsedUrlProjectRef: string | undefined;
+
+    if (urlEntry) {
+      const rawUrl = urlEntry.value;
+      const isPlaceholder =
+        !rawUrl || /your[-_]project|<.*>|placeholder|example\.com|changeme|xxxx/i.test(rawUrl);
+
+      if (isPlaceholder) {
+        pushUniqueFinding({
+          id: `env-supabase-url-placeholder-${envF}`,
+          category: 'api-secrets',
+          provider: 'supabase',
+          level: isDevOnlyEnv ? 'warning' : 'critical',
+          title: `${urlEntry.key} Masih Placeholder/Kosong (${envF})`,
+          detail: `${envF}:${urlEntry.line} tidak mengarah ke instance Supabase aktif ("${rawUrl}").`,
+          file: envF,
+          line: urlEntry.line,
+          remediation: 'Isi dengan URL HTTPS resmi project Supabase Anda (https://<project-ref>.supabase.co).',
+        });
+        if (isDevOnlyEnv) markWarning(15);
+        else markCritical(70);
+      } else {
+        try {
+          const parsed = new URL(rawUrl);
+          if (!isDevOnlyEnv && isLocalOrPrivateHost(parsed.hostname)) {
+            pushUniqueFinding({
+              id: `prod-mismatch-supabase-localhost-${envF}`,
+              category: 'api-secrets',
+              provider: 'supabase',
+              level: 'critical',
+              title: `Konfigurasi Supabase Mengarah ke Localhost/IP Privat (${envF})`,
+              detail: `${envF}:${urlEntry.line} menyetel ${urlEntry.key} ke "${rawUrl}".`,
+              file: envF,
+              line: urlEntry.line,
+              remediation: 'Ubah ke instance Supabase Cloud produksi resmi (https://<project-ref>.supabase.co).',
+            });
+            markCritical(70);
+          } else if (!isDevOnlyEnv && parsed.protocol !== 'https:') {
+            pushUniqueFinding({
+              id: `env-supabase-url-insecure-http-${envF}`,
+              category: 'api-secrets',
+              provider: 'supabase',
+              cwe: 'CWE-319',
+              level: 'critical',
+              title: `${urlEntry.key} Tidak Menggunakan HTTPS (${envF})`,
+              detail: `URL "${rawUrl}" pada ${envF}:${urlEntry.line} menggunakan ${parsed.protocol}.`,
+              file: envF,
+              line: urlEntry.line,
+              remediation: 'Gunakan URL HTTPS resmi.',
+            });
+            markCritical(65);
+          } else {
+            const officialMatch = parsed.hostname.match(/^([a-z0-9-]+)\.supabase\.(co|in)$/i);
+            if (officialMatch) parsedUrlProjectRef = officialMatch[1];
+          }
+        } catch {
+          pushUniqueFinding({
+            id: `env-supabase-url-malformed-${envF}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            level: 'critical',
+            title: `Format ${urlEntry.key} Tidak Valid (${envF})`,
+            detail: `Nilai "${rawUrl}" pada ${envF}:${urlEntry.line} bukan URL valid.`,
+            file: envF,
+            line: urlEntry.line,
+            remediation: 'Perbaiki menjadi format https://<project-ref>.supabase.co.',
+          });
+          markCritical(70);
+        }
+      }
+    }
+
+    if (anonEntry) {
+      const jwtCheck = validateSupabaseJwt(anonEntry.value);
+      if (!jwtCheck.isValidJwt) {
+        pushUniqueFinding({
+          id: `env-anon-jwt-invalid-${envF}`,
+          category: 'api-secrets',
+          provider: 'supabase',
+          level: 'critical',
+          title: `${anonEntry.key} Bukan JWT Valid (${envF})`,
+          detail: `Validasi JWT gagal pada ${envF}:${anonEntry.line}: ${jwtCheck.errorReason}`,
+          file: envF,
+          line: anonEntry.line,
+          remediation: 'Salin ulang Anon Public Key dari Supabase Dashboard > Settings > API.',
+        });
+        markCritical(70);
+      } else {
+        if (jwtCheck.role === 'service_role') {
+          pushUniqueFinding({
+            id: `env-anon-contains-service-role-${envF}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            cwe: 'CWE-200',
+            level: 'critical',
+            title: `Service Role Key Dimasukkan ke ${anonEntry.key} (${envF})`,
+            detail: `JWT di ${envF}:${anonEntry.line} memiliki role="service_role" yang berbahaya jika terekspos ke browser!`,
+            file: envF,
+            line: anonEntry.line,
+            remediation: 'Segera ganti dengan JWT ber-role "anon" dan rotasi Service Role Key Anda.',
+          });
+          markCritical(85);
+        } else if (jwtCheck.isExpired) {
+          pushUniqueFinding({
+            id: `env-anon-jwt-expired-${envF}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            level: 'critical',
+            title: `${anonEntry.key} Sudah Kedaluwarsa (${envF})`,
+            detail: `JWT di ${envF}:${anonEntry.line} kedaluwarsa pada ${jwtCheck.expDateIso}.`,
+            file: envF,
+            line: anonEntry.line,
+            remediation: 'Perbarui Anon Key dengan token aktif dari Supabase Dashboard.',
+          });
+          markCritical(75);
+        } else if (jwtCheck.isExpiringSoon) {
+          pushUniqueFinding({
+            id: `env-anon-jwt-expiring-soon-${envF}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            level: 'warning',
+            title: `${anonEntry.key} Akan Segera Kedaluwarsa (${envF})`,
+            detail: `JWT di ${envF}:${anonEntry.line} kedaluwarsa pada ${jwtCheck.expDateIso} (< 7 hari).`,
+            file: envF,
+            line: anonEntry.line,
+            remediation: 'Siapkan rotasi Anon Key sebelum tanggal kedaluwarsa.',
+          });
+          markWarning(15);
+        }
+
+        if (parsedUrlProjectRef && jwtCheck.ref && parsedUrlProjectRef !== jwtCheck.ref) {
+          pushUniqueFinding({
+            id: `env-supabase-ref-mismatch-${envF}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            level: 'critical',
+            title: `Project Ref URL dan Anon Key Tidak Cocok (${envF})`,
+            detail: `URL merujuk ke project "${parsedUrlProjectRef}", sedangkan JWT milik project "${jwtCheck.ref}".`,
+            file: envF,
+            line: anonEntry.line,
+            remediation: 'Pastikan SUPABASE_URL dan SUPABASE_ANON_KEY berasal dari project yang sama.',
+          });
+          markCritical(75);
+        }
+      }
+    } else if (urlEntry && !isDevOnlyEnv && (!hasSupabaseAnonAnywhere || envF === '.env.production')) {
+      pushUniqueFinding({
+        id: `env-missing-anon-key-${envF}`,
+        category: 'api-secrets',
+        provider: 'supabase',
+        level: 'critical',
+        title: `SUPABASE_ANON_KEY Tidak Ditemukan (${envF})`,
+        detail: `${envF} mendefinisikan ${urlEntry.key} tanpa SUPABASE_ANON_KEY.`,
+        file: envF,
+        line: urlEntry.line,
+        remediation: 'Tambahkan SUPABASE_ANON_KEY yang valid pada berkas environment ini.',
+      });
+      markCritical(65);
+    }
+
+    // Universal checks per env entry
+    for (const entry of entries) {
+      // Public prefix exposing server/database secret
+      if (PUBLIC_ENV_PREFIX_REGEX.test(entry.key) && SENSITIVE_ENV_KEY_REGEX.test(entry.key)) {
+        pushUniqueFinding({
+          id: `env-public-secret-expose-${envF}-${entry.key}`,
+          category: 'api-secrets',
+          provider: 'env',
+          cwe: 'CWE-200',
+          level: 'critical',
+          title: `Variabel Rahasia Server Ter-expose ke Browser via Prefix Publik (${entry.key})`,
+          detail: `Variabel ${entry.key} di ${envF}:${entry.line} memiliki prefix publik (VITE_/NEXT_PUBLIC_/dll.) sehingga ikut masuk ke bundle JavaScript browser.`,
+          file: envF,
+          line: entry.line,
+          remediation: `Hapus prefix publik dari ${entry.key} dan gunakan hanya di server/API route/Worker.`,
+        });
+        markCritical(80);
+      }
+
+      // Database URI pointing to localhost in strict production env
+      if (
+        isStrictProdEnv &&
+        /^(?:DATABASE_URL|MONGODB_URI|MONGO_URI|POSTGRES_URL|MYSQL_URL|REDIS_URL)$/i.test(entry.key) &&
+        /^(?:postgres(?:ql)?|mongodb(?:\+srv)?|mysql2?|rediss?):\/\/(?:[^@]*@)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0)/i.test(
+          entry.value
+        )
+      ) {
+        pushUniqueFinding({
+          id: `env-prod-db-localhost-${envF}-${entry.key}`,
+          category: 'api-secrets',
+          provider: 'env',
+          level: 'critical',
+          title: `${entry.key} Mengarah ke Localhost pada Konfigurasi Produksi (${envF})`,
+          detail: `${envF}:${entry.line} menyetel ${entry.key} ke localhost/127.0.0.1 pada environment produksi.`,
+          file: envF,
+          line: entry.line,
+          remediation: `Arahkan ${entry.key} ke host database produksi terenkripsi (TLS/SSL).`,
+        });
+        markCritical(70);
+      }
+
+      // Sandbox payment keys in non-dev env
+      if (!isDevOnlyEnv) {
+        const isMidtransSandboxVal =
+          /^SB-(?:Mid-)?/i.test(entry.value) && /MIDTRANS|SB-Mid-/i.test(`${entry.key}=${entry.value}`);
+        const isMidtransProdFlagFalse =
+          /(?:VITE_)?MIDTRANS_IS_PRODUCTION$/i.test(entry.key) && entry.value.toLowerCase() === 'false';
+
+        if (isMidtransSandboxVal || isMidtransProdFlagFalse) {
+          const level = isStrictProdEnv ? 'critical' : 'warning';
+          pushUniqueFinding({
+            id: `prod-mismatch-midtrans-sandbox-${envF}-${entry.key}`,
+            category: 'api-secrets',
+            provider: 'midtrans',
+            level,
+            title: `Kredensial Midtrans Mode Sandbox di ${envF}`,
+            detail: `${entry.key} pada ${envF}:${entry.line} menggunakan konfigurasi Sandbox.`,
+            file: envF,
+            line: entry.line,
+            remediation: 'Ganti dengan Midtrans Production Key resmi dan set MIDTRANS_IS_PRODUCTION=true.',
+          });
+          if (level === 'critical') markCritical(60);
+          else markWarning(20);
+        }
+
+        if (/^(?:sk|rk|pk)_test_[0-9a-zA-Z]{16,}/.test(entry.value)) {
+          const level = isStrictProdEnv ? 'critical' : 'warning';
+          pushUniqueFinding({
+            id: `prod-mismatch-stripe-sandbox-${envF}-${entry.key}`,
+            category: 'api-secrets',
+            provider: 'stripe',
+            level,
+            title: `Kredensial Stripe Mode Test/Sandbox di ${envF}`,
+            detail: `${entry.key} pada ${envF}:${entry.line} menggunakan Stripe test key.`,
+            file: envF,
+            line: entry.line,
+            remediation: 'Ganti dengan Stripe Live Key (pk_live_... / sk_live_...) untuk produksi.',
+          });
+          if (level === 'critical') markCritical(60);
+          else markWarning(20);
+        }
+      }
+    }
+  }
+
+  // 7. Production Bundle Leak Inspector (Vite / Next.js / Nuxt / Astro / Generic dist/build)
+  const clientBundleDirs = [
+    path.join(targetDir, '.output', 'public'),
+    path.join(targetDir, '.next', 'static'),
+    path.join(targetDir, 'dist'),
+    path.join(targetDir, 'client', 'dist'),
+    path.join(targetDir, 'build'),
+  ];
+  const serverBundleDirs = [path.join(targetDir, '.output', 'server')];
+  const bundleExts = new Set(['.js', '.mjs', '.cjs', '.html', '.json']);
+  const bundleExclude = new Set(['node_modules', '.git']);
+  const inspectedBundleFiles = new Set<string>();
+
+  const scanBundleFile = (fullOut: string, isClientBundle: boolean) => {
+    if (inspectedBundleFiles.has(fullOut)) return;
+    inspectedBundleFiles.add(fullOut);
+
+    const outContent = readFileSafe(fullOut, 3 * 1024 * 1024);
+    if (!outContent) return;
+    const relOut = path.relative(targetDir, fullOut);
+
+    if (
+      /(?:https?:\/\/)?(?:127\.0\.0\.1|localhost):54321\b/.test(outContent) ||
+      (/\b54321\b/.test(outContent) && /supabase|auth\/v1|rest\/v1/i.test(outContent))
+    ) {
+      pushUniqueFinding({
+        id: `prod-bundle-leak-54321-${relOut}`,
+        category: 'api-secrets',
+        provider: 'bundle',
+        level: 'critical',
+        title: 'Bocoran Port Supabase Lokal (54321) di Bundle Produksi',
+        detail: `Bundle ${relOut} memuat referensi port lokal 54321.`,
+        file: relOut,
+        remediation: 'Pastikan .env.production menggunakan URL produksi lalu jalankan rebuild.',
+      });
+      markCritical(75);
+    }
+
+    if (
+      /(?:postgres(?:ql)?|mongodb(?:\+srv)?|mysql2?|rediss?):\/\/[^:\s'"`]+:[^@\s'"`]+@[^\s'"`]+/i.test(outContent)
+    ) {
+      pushUniqueFinding({
+        id: `prod-bundle-leak-db-uri-${relOut}`,
+        category: 'api-secrets',
+        provider: 'bundle',
+        cwe: 'CWE-200',
+        level: 'critical',
+        title: 'Bocoran String Koneksi Database Berpassword di Bundle Produksi',
+        detail: `Berkas bundle ${relOut} memuat connection string database (Postgres/MongoDB/MySQL/Redis) lengkap dengan password!`,
+        file: relOut,
+        remediation: 'Hapus URI database dari kode client/bundle, rotasi password database segera, dan rebuild.',
+      });
+      markCritical(85);
+    }
+
+    if (isClientBundle) {
+      if (/(?:https?|wss?):\/\/127\.0\.0\.1(?::\d{2,5})?\b/.test(outContent)) {
+        pushUniqueFinding({
+          id: `prod-bundle-leak-127-${relOut}`,
+          category: 'api-secrets',
+          provider: 'bundle',
+          level: 'warning',
+          title: 'Referensi Endpoint Localhost (127.0.0.1) di Bundle Browser',
+          detail: `Client bundle ${relOut} memuat alamat 127.0.0.1 yang tidak dapat diakses pengguna publik.`,
+          file: relOut,
+          remediation: 'Periksa variabel environment publik lalu rebuild produksi.',
+        });
+        markWarning(20);
+      }
+
+      jwtFinderRegex.lastIndex = 0;
+      let bJwt: RegExpExecArray | null;
+      while ((bJwt = jwtFinderRegex.exec(outContent)) !== null) {
+        const check = validateSupabaseJwt(bJwt[0]);
+        if (check.isValidJwt && check.role === 'service_role') {
+          pushUniqueFinding({
+            id: `prod-bundle-leak-service-role-${relOut}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            cwe: 'CWE-200',
+            level: 'critical',
+            title: 'Kebocoran Supabase Service Role Key di Bundle Browser Produksi',
+            detail: `JWT role="service_role" ditemukan di dalam hasil build browser ${relOut}.`,
+            file: relOut,
+            remediation: 'Hapus variabel publik berisi service_role key, rotasi key, dan rebuild.',
+          });
+          markCritical(85);
+          break;
+        }
+      }
+
+      if (
+        /(?:SB-Mid-server-|Mid-server-)[A-Za-z0-9_\-]{12,}/.test(outContent) ||
+        /\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}\b/.test(outContent) ||
+        /\bsk-(?:proj-|ant-api03-)[A-Za-z0-9_\-]{35,}\b/.test(outContent) ||
+        /\bAKIA[0-9A-Z]{16}\b/.test(outContent)
+      ) {
+        pushUniqueFinding({
+          id: `prod-bundle-leak-server-secret-${relOut}`,
+          category: 'api-secrets',
+          provider: 'bundle',
+          cwe: 'CWE-200',
+          level: 'critical',
+          title: 'Kebocoran Server Secret Key (Payment/LLM/AWS) di Bundle Browser',
+          detail: `Client bundle ${relOut} memuat secret key yang seharusnya hanya ada di server.`,
+          file: relOut,
+          remediation: 'Pindahkan secret key ke backend/worker, rotasi key, dan rebuild.',
+        });
+        markCritical(85);
+      }
+    }
+  };
+
+  // Avoid scanning our own CLI's compiled dist/ if it's purely a Node CLI/library with no frontend framework
+  const hasFrontendOrWebBundle =
+    stack.frameworks.some((f) =>
+      ['vite', 'nextjs', 'nuxt', 'astro', 'sveltekit', 'remix', 'tanstack-start', 'lovable'].includes(f)
+    ) || fs.existsSync(path.join(targetDir, 'index.html'));
+
+  if (hasFrontendOrWebBundle) {
+    for (const outDir of clientBundleDirs) {
+      for (const f of walkFiles(outDir, bundleExts, bundleExclude, true)) {
+        scanBundleFile(f, true);
+      }
+    }
+    for (const srvOutDir of serverBundleDirs) {
+      for (const f of walkFiles(srvOutDir, bundleExts, bundleExclude, true)) {
+        scanBundleFile(f, false);
+      }
+    }
+  }
+
+  if (findings.length === 0) {
+    findings.push({
+      id: 'secret-clean',
+      category: 'api-secrets',
+      provider: 'universal',
+      level: 'info',
+      title: 'Pemindaian Rahasia, Auth SAST & Bundle Produksi Bersih',
+      detail: `Memindai ${scannedFilesCount} berkas kode/konfigurasi, berkas .env*, dan ${inspectedBundleFiles.size} berkas bundle. Tidak ditemukan bocoran kredensial maupun celah auth/web SAST.`,
+    });
+  }
+
+  return {
+    id: 'api-secrets',
+    name: 'Rahasia API, Auth & Web Security',
+    description:
+      'Deteksi rahasia lintas DB/Cloud/LLM/Payment, validasi .env & JWT, Web/Auth SAST (CORS/XSS/TLS/eval), dan inspeksi bundle produksi',
+    status,
+    score: clampScore(score),
+    summary:
+      status === 'passed'
+        ? `Lolos audit: ${scannedFilesCount} berkas kode/config, .env*, dan ${inspectedBundleFiles.size} berkas bundle bersih.`
+        : status === 'warning'
+        ? 'Ditemukan peringatan keamanan web/auth atau konfigurasi kredensial yang perlu ditinjau.'
+        : 'Ditemukan celah kritis berupa bocoran kredensial, rahasia di client/bundle, atau miskonfigurasi auth/TLS.',
+    findings,
+    durationMs: Date.now() - startTime,
+  };
+}

@@ -1,22 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { runSecurityAudit } from './scanner.js';
+import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import {
   formatAutoFixPrompt,
   formatMarkdownReport,
+  formatStackSummary,
   formatTerminalReport,
 } from './formatters.js';
 import { startSecurityServer } from './server.js';
 import { startMcpStdioServer } from './mcp.js';
 import type { SecurityPillarId } from './types.js';
-
-const VERSION = '1.0.0';
-const VALID_PILLARS = new Set<SecurityPillarId>([
-  'database-rls',
-  'api-secrets',
-  'vulnerable-dependencies',
-  'build-integrity',
-]);
+import { SCRDEV_VERSION, normalizePillarId } from './utils.js';
 
 interface ParsedArgs {
   command: string;
@@ -25,7 +19,17 @@ interface ParsedArgs {
 }
 
 function parseArgs(argv: string[]): ParsedArgs {
-  const knownCommands = new Set(['scan', 'serve', 'mcp', 'help', '--help', '-h', '--version', '-v']);
+  const knownCommands = new Set([
+    'scan',
+    'detect',
+    'serve',
+    'mcp',
+    'help',
+    '--help',
+    '-h',
+    '--version',
+    '-v',
+  ]);
   let idx = 0;
   let command = 'scan';
 
@@ -66,23 +70,25 @@ function parseArgs(argv: string[]): ParsedArgs {
 }
 
 function printHelp(): void {
-  console.log(`ArtaSec v${VERSION} — Standalone Pre-Flight & Static Security Scanner
+  console.log(`ScrDev v${SCRDEV_VERSION} — Universal Multi-Database & Pre-Flight Security Scanner
+Repo: https://github.com/chusni12/SecureDev
 
 Penggunaan:
-  artasec scan [path] [opsi]    Memindai direktori proyek (default: direktori saat ini)
-  artasec [path] [opsi]         Sama dengan 'artasec scan [path]'
-  artasec serve [--port 4050] [--path <dir>]
+  scrdev scan [path] [opsi]     Memindai keamanan proyek secara menyeluruh (default: cwd)
+  scrdev [path] [opsi]          Sama dengan 'scrdev scan [path]'
+  scrdev detect [path] [--json] Mendeteksi stack DB/ORM/Cloud/Framework proyek secara cepat
+  scrdev serve [--port 4050] [--path <dir>]
                                 Menyalakan Web Dashboard & REST API (/api/security/audit)
-  artasec mcp                   Menjalankan MCP JSON-RPC stdio server
-  artasec --version             Menampilkan versi CLI
+  scrdev mcp                    Menjalankan MCP JSON-RPC stdio server
+  scrdev --version              Menampilkan versi CLI
 
 Opsi 'scan':
   --json                        Cetak laporan JSON lengkap ke stdout
   --prompt                      Cetak prompt Auto-Fix AI siap tempel ke stdout
   --md <file>                   Simpan laporan Markdown ke <file>
   --out <file>                  Simpan laporan JSON ke <file>
-  --pillar <id1,id2>            Filter pilar (database-rls,api-secrets,vulnerable-dependencies,build-integrity)
-  --skip-deps                   Lewati npm audit
+  --pillar <id1,id2>            Filter pilar (database-security,api-secrets,vulnerable-dependencies,build-integrity)
+  --skip-deps                   Lewati audit CVE dependensi
   --skip-git-fetch              Lewati git fetch origin
   --fail-on-critical            Exit code 1 jika terdapat temuan critical
   --strict                      Exit code 1 jika terdapat temuan critical atau warning
@@ -93,7 +99,7 @@ async function main(): Promise<void> {
   const { command, flags, positionals } = parseArgs(process.argv.slice(2));
 
   if (command === '--version' || command === '-v' || flags.version === true) {
-    console.log(VERSION);
+    console.log(SCRDEV_VERSION);
     process.exit(0);
   }
 
@@ -115,13 +121,30 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'detect') {
+    const targetPath = path.resolve(
+      positionals[0] || (typeof flags.path === 'string' ? flags.path : process.cwd())
+    );
+    const stack = detectProjectStack(targetPath);
+    if (flags.json === true) {
+      console.log(JSON.stringify(stack, null, 2));
+    } else {
+      console.log(`ScrDev v${SCRDEV_VERSION} — Stack Detection`);
+      console.log(`Project : ${targetPath}`);
+      console.log(`Stack   : ${formatStackSummary(stack)}`);
+      if (stack.languages.length > 0) console.log(`Langs   : ${stack.languages.join(', ')}`);
+      if (stack.productionTarget) console.log(`Prod    : ${stack.productionTarget}`);
+    }
+    return;
+  }
+
   // Default: scan
   const targetPath = positionals[0] || (typeof flags.path === 'string' ? flags.path : process.cwd());
   const rawPillar = typeof flags.pillar === 'string' ? flags.pillar : '';
   const pillars = rawPillar
     .split(',')
-    .map((p) => p.trim() as SecurityPillarId)
-    .filter((p) => VALID_PILLARS.has(p));
+    .map((p) => normalizePillarId(p))
+    .filter((p): p is SecurityPillarId => p !== null);
 
   const report = await runSecurityAudit(targetPath, {
     pillars: pillars.length > 0 ? pillars : undefined,
@@ -159,6 +182,6 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(`[ArtaSec Error] ${message}`);
+  console.error(`[ScrDev Error] ${message}`);
   process.exit(1);
 });

@@ -1,15 +1,35 @@
-# ArtaSec
+# ScrDev
 
-**ArtaSec** adalah alat audit keamanan statis dan pre-flight mandiri yang diekstrak dari ArtaStudio (`security.ts`). Berjalan tanpa dependensi runtime eksternal (hanya Node.js built-ins) dan mendukung:
+**ScrDev** ([github.com/chusni12/SecureDev](https://github.com/chusni12/SecureDev)) adalah alat audit keamanan statis dan *pre-flight* universal lintas database, cloud, dan web stack — berjalan mandiri dengan **zero runtime dependencies** (hanya Node.js built-ins).
 
-- **Global CLI (`artasec`)**
-- **Web Dashboard & REST API (`artasec serve`)**
-- **MCP Stdio Server (`artasec mcp`)**
-- **Programmatic Node SDK (`runSecurityAudit`)**
+ScrDev dilengkapi **Auto-Stack Detection** sehingga secara otomatis mendeteksi database, ORM, cloud platform, dan framework yang digunakan proyek Anda dan hanya menjalankan pemeriksaan yang relevan tanpa *false positive*.
+
+## Cakupan Keamanan Multi-Database & Stack
+
+| Lapisan / Ekosistem | Pemeriksaan Otomatis |
+| :--- | :--- |
+| **Supabase & PostgreSQL** | RLS aktif/nonaktif, policy `USING (true)` / `WITH CHECK (true)` berbahaya, `SECURITY DEFINER` tanpa `SET search_path`, unrevoked privileged RPC, trigger trap, regresi kolom terhapus (`42703`), Edge Function webhook `verify_jwt`, validasi JWT Anon/Service Role |
+| **MongoDB & Mongoose** | NoSQL Injection (`$where`, `$function`, `$accumulator`), input `req.body`/`req.query`/`req.params` langsung ke query, `$regex` ReDoS, TLS dimatikan (`tls=false`), `strictQuery: false` / `strict: false`, kebocoran URI `mongodb+srv://` |
+| **Cloudflare (Workers, D1, KV, R2)** | Secret plaintext di `[vars]` pada `wrangler.toml`/`wrangler.jsonc`, `.dev.vars` terlacak Git, **D1 SQL Injection** (`.prepare(\`...\${x}\`)` tanpa `.bind()`), R2 key path traversal |
+| **Firebase (Firestore, RTDB, Storage)** | `firestore.rules` & `storage.rules` (`allow ...: if true`, rule test-mode kedaluwarsa/terbuka, potensi IDOR tanpa cek `request.auth.uid`), `database.rules.json` (`.read`/`.write: true`), kebocoran file Admin Service Account JSON |
+| **SQL & ORM (Prisma, Drizzle, TypeORM, Sequelize, Knex, MySQL, SQLite, Turso, Neon, PlanetScale)** | `$queryRawUnsafe` / `$executeRawUnsafe`, `sql.raw()` interpolasi, template literal SQLi di `.query()`/`.execute()`, `prisma/schema.prisma` hardcoded URL, TypeORM `synchronize: true`, `sslmode=disable` / `rejectUnauthorized: false` |
+| **Redis & Upstash** | Koneksi remote plaintext `redis://` (tanpa TLS `rediss://`), URI tanpa password, perintah destruktif (`flushall`/`flushdb`), Lua script injection di `redis.eval()` |
+| **AWS (S3, DynamoDB, IAM) & Docker / Terraform** | S3 ACL publik (`public-read-write`), IAM wildcard (`Allow * on *`), DynamoDB expression injection, port DB terbuka `0.0.0.0` di `docker-compose.yml`, password default / `POSTGRES_HOST_AUTH_METHOD=trust`, secret di `Dockerfile`, container berjalan sebagai `root` |
+| **Universal Secrets, Auth & Web SAST** | 17+ pola kredensial (DB URI, AWS `AKIA`, GitHub PAT, OpenAI/Anthropic/Groq, Stripe/Midtrans/Xendit, SendGrid, Slack, Private Key), `.env*` terlacak Git, bocoran via prefix publik (`VITE_`, `NEXT_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`, `EXPO_PUBLIC_`, `REACT_APP_`), `NODE_TLS_REJECT_UNAUTHORIZED=0`, hardcoded JWT secret, `jwt.decode()` tanpa `verify()`, CORS `*` + `credentials: true`, `eval()`, XSS tanpa DOMPurify, inspeksi bundle produksi |
+| **Dependencies & Build / Git** | Audit CVE multi package manager (`npm`, `pnpm`, `yarn`, `bun`), `.gitignore` hygiene (`.env`, `.dev.vars`), framework-aware build check, dan sinkronisasi Git remote real-time |
+
+## Mode Penggunaan
+
+- **Global CLI (`scrdev`)**
+- **Web Dashboard & REST API (`scrdev serve`)**
+- **MCP Stdio Server (`scrdev mcp`)**
+- **Programmatic Node SDK (`runSecurityAudit`, `detectProjectStack`)**
 
 ## Instalasi & Link Global
 
 ```bash
+git clone https://github.com/chusni12/SecureDev.git
+cd SecureDev
 npm install
 npm run build
 npm link
@@ -19,48 +39,65 @@ npm link
 
 ```bash
 # Pindai proyek saat ini atau path tertentu
-artasec scan "D:\titip\artaloka asset\artaloka-main\artaloka-main"
+scrdev scan "/path/ke/proyek"
+
+# Deteksi stack proyek secara cepat
+scrdev detect "/path/ke/proyek"
+
+# Mode CI strict (exit code 1 jika ada critical atau warning)
+scrdev scan . --strict
 
 # Output JSON / AI Auto-Fix Prompt / File Markdown
-artasec scan . --json
-artasec scan . --prompt
-artasec scan . --md ./security-report.md --out ./security-report.json
+scrdev scan . --json
+scrdev scan . --prompt
+scrdev scan . --md ./scrdev-report.md --out ./scrdev-report.json
 
-# Filter pilar atau strict exit code untuk CI
-artasec scan . --pillar database-rls,api-secrets --fail-on-critical
+# Filter pilar tertentu
+scrdev scan . --pillar database-security,api-secrets --fail-on-critical
 ```
 
-## Web Dashboard & Endpoint Kompatibel ArtaStudio
+## Web Dashboard & REST API
 
 ```bash
-artasec serve --port 4050 --path "D:\titip\artaloka asset\artaloka-main\artaloka-main"
+scrdev serve --port 4050 --path "/path/ke/proyek"
 ```
 
 - UI Dashboard: `http://127.0.0.1:4050/`
-- JSON API: `GET http://127.0.0.1:4050/api/security/audit?projectPath=...`
+- JSON Audit API: `GET http://127.0.0.1:4050/api/security/audit?projectPath=...`
+- JSON Stack API: `GET http://127.0.0.1:4050/api/security/stack?projectPath=...`
 
 ## Konfigurasi MCP Server
 
-Tambahkan ke konfigurasi MCP Antigravity / Cursor / Claude Desktop:
+Tambahkan ke konfigurasi MCP (Antigravity / Cursor / Claude Desktop):
 
 ```json
 {
   "mcpServers": {
-    "artasec": {
+    "scrdev": {
       "command": "node",
-      "args": ["C:/Users/VERSA BIKININ/artasec/bin/artasec.js", "mcp"]
+      "args": ["C:/Users/VERSA BIKININ/SecureDev/bin/scrdev.js", "mcp"]
     }
   }
 }
 ```
 
-Tools yang tersedia: `artasec_scan` dan `artasec_autofix_prompt`.
+MCP Tools yang tersedia:
+- `scrdev_scan`
+- `scrdev_autofix_prompt`
+- `scrdev_detect_stack`
 
 ## Penggunaan Node SDK
 
 ```ts
-import { runSecurityAudit, formatAutoFixPrompt } from 'artasec';
+import { runSecurityAudit, detectProjectStack, formatAutoFixPrompt } from 'scrdev';
 
+const stack = detectProjectStack('/path/to/project');
 const report = await runSecurityAudit('/path/to/project');
-console.log(report.overallScore, report.overallStatus);
+console.log(stack.databases, report.overallScore, report.overallStatus);
+```
+
+## Menjalankan Pengujian
+
+```bash
+npm test
 ```

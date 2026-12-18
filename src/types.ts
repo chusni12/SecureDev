@@ -1,11 +1,80 @@
 export type SecurityPillarId =
-  | 'database-rls'
+  | 'database-security'
   | 'api-secrets'
   | 'vulnerable-dependencies'
   | 'build-integrity';
 
+/** Backward-compatible input accepting legacy 'database-rls' alias */
+export type SecurityPillarInput = SecurityPillarId | 'database-rls';
+
 export type SecurityStatus = 'passed' | 'warning' | 'failed';
 export type SecurityFindingLevel = 'info' | 'warning' | 'critical';
+
+export type DetectedDatabase =
+  | 'supabase'
+  | 'postgresql'
+  | 'mongodb'
+  | 'cloudflare-d1'
+  | 'cloudflare-kv'
+  | 'cloudflare-r2'
+  | 'firebase-firestore'
+  | 'firebase-rtdb'
+  | 'firebase-storage'
+  | 'mysql'
+  | 'sqlite'
+  | 'turso'
+  | 'neon'
+  | 'planetscale'
+  | 'redis'
+  | 'upstash'
+  | 'dynamodb'
+  | 's3';
+
+export type DetectedOrm =
+  | 'prisma'
+  | 'drizzle'
+  | 'mongoose'
+  | 'typeorm'
+  | 'sequelize'
+  | 'knex'
+  | 'kysely';
+
+export type DetectedCloud =
+  | 'supabase'
+  | 'cloudflare'
+  | 'firebase'
+  | 'aws'
+  | 'vercel'
+  | 'docker'
+  | 'terraform';
+
+export type DetectedFramework =
+  | 'vite'
+  | 'nextjs'
+  | 'nuxt'
+  | 'astro'
+  | 'sveltekit'
+  | 'remix'
+  | 'tanstack-start'
+  | 'express'
+  | 'fastify'
+  | 'hono'
+  | 'nestjs'
+  | 'lovable'
+  | 'node';
+
+export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun' | 'none';
+
+export interface StackProfile {
+  databases: DetectedDatabase[];
+  orms: DetectedOrm[];
+  clouds: DetectedCloud[];
+  frameworks: DetectedFramework[];
+  packageManager: PackageManager;
+  languages: string[];
+  hasDocker: boolean;
+  productionTarget: string | null;
+}
 
 export interface SecurityFinding {
   id: string;
@@ -16,6 +85,8 @@ export interface SecurityFinding {
   file?: string;
   line?: number;
   remediation?: string;
+  provider?: string;
+  cwe?: string;
 }
 
 export interface SecurityPillarResult {
@@ -56,8 +127,11 @@ export interface SecurityGitSyncInfo {
 }
 
 export interface SecurityAuditReport {
+  tool: 'ScrDev';
+  version: string;
   timestamp: string;
   projectPath: string;
+  detectedStack: StackProfile;
   overallStatus: SecurityStatus;
   overallScore: number;
   canDeploy: boolean;
@@ -67,7 +141,7 @@ export interface SecurityAuditReport {
 }
 
 export interface SecurityScanOptions {
-  pillars?: SecurityPillarId[];
+  pillars?: SecurityPillarInput[];
   skipDeps?: boolean;
   skipGitFetch?: boolean;
 }

@@ -1,6 +1,8 @@
-import { runSecurityAudit } from './scanner.js';
+import path from 'node:path';
+import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import { formatAutoFixPrompt } from './formatters.js';
 import type { SecurityPillarId } from './types.js';
+import { SCRDEV_VERSION, normalizePillarId } from './utils.js';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -8,13 +10,6 @@ interface JsonRpcRequest {
   method?: string;
   params?: Record<string, unknown>;
 }
-
-const VALID_PILLARS = new Set<SecurityPillarId>([
-  'database-rls',
-  'api-secrets',
-  'vulnerable-dependencies',
-  'build-integrity',
-]);
 
 type TransportMode = 'ndjson' | 'content-length';
 
@@ -32,10 +27,7 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
   const method = req.method;
   const id = req.id;
 
-  // Notifications have no id
-  if (id === undefined || id === null) {
-    return;
-  }
+  if (id === undefined || id === null) return;
 
   if (method === 'initialize') {
     sendJsonRpc(
@@ -48,8 +40,8 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
             tools: {},
           },
           serverInfo: {
-            name: 'artasec',
-            version: '1.0.0',
+            name: 'scrdev',
+            version: SCRDEV_VERSION,
           },
         },
       },
@@ -71,9 +63,9 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
         result: {
           tools: [
             {
-              name: 'artasec_scan',
+              name: 'scrdev_scan',
               description:
-                'Memindai keamanan proyek secara lokal: Supabase RLS/SQL migrasi, secrets & JWT, dependensi CVE, integritas build & sinkronisasi Git.',
+                'Memindai keamanan proyek secara menyeluruh & auto-detect stack: Supabase/PostgreSQL RLS, MongoDB NoSQLi, Cloudflare (Wrangler/D1/KV/R2), Firebase Rules, Prisma/Drizzle/SQL, Redis/Upstash, AWS/Docker, Universal Secrets & Web/Auth SAST, CVE dependencies, dan Git/Build integrity.',
               inputSchema: {
                 type: 'object',
                 properties: {
@@ -84,11 +76,11 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
                   pillar: {
                     type: 'string',
                     description:
-                      'Opsional: filter pilar tertentu (database-rls, api-secrets, vulnerable-dependencies, build-integrity).',
+                      'Opsional: filter pilar tertentu (database-security, api-secrets, vulnerable-dependencies, build-integrity). Alias database-rls tetap didukung.',
                   },
                   skipDeps: {
                     type: 'boolean',
-                    description: 'Opsional: lewati pemeriksaan npm audit.',
+                    description: 'Opsional: lewati audit CVE dependensi.',
                   },
                   skipGitFetch: {
                     type: 'boolean',
@@ -99,9 +91,24 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
               },
             },
             {
-              name: 'artasec_autofix_prompt',
+              name: 'scrdev_autofix_prompt',
               description:
-                'Memindai proyek target lalu menghasilkan ringkasan prompt siap-pakai berisi seluruh temuan critical dan warning beserta rekomendasinya.',
+                'Memindai proyek target dengan ScrDev lalu menghasilkan prompt perbaikan otomatis berisi seluruh temuan critical/warning dan rekomendasinya.',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  projectPath: {
+                    type: 'string',
+                    description: 'Path absolut direktori proyek target.',
+                  },
+                },
+                required: ['projectPath'],
+              },
+            },
+            {
+              name: 'scrdev_detect_stack',
+              description:
+                'Mendeteksi secara cepat database, ORM, cloud platform, framework, dan package manager yang dipakai proyek target.',
               inputSchema: {
                 type: 'object',
                 properties: {
@@ -128,12 +135,12 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
     const projectPath = String(toolArgs.projectPath || process.cwd());
 
     try {
-      if (toolName === 'artasec_scan') {
+      if (toolName === 'scrdev_scan') {
         const rawPillar = typeof toolArgs.pillar === 'string' ? toolArgs.pillar : '';
         const pillars = rawPillar
           .split(',')
-          .map((s) => s.trim() as SecurityPillarId)
-          .filter((s) => VALID_PILLARS.has(s));
+          .map((s) => normalizePillarId(s))
+          .filter((s): s is SecurityPillarId => s !== null);
 
         const report = await runSecurityAudit(projectPath, {
           pillars: pillars.length > 0 ? pillars : undefined,
@@ -146,12 +153,7 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
             jsonrpc: '2.0',
             id,
             result: {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify(report, null, 2),
-                },
-              ],
+              content: [{ type: 'text', text: JSON.stringify(report, null, 2) }],
             },
           },
           mode
@@ -159,20 +161,29 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
         return;
       }
 
-      if (toolName === 'artasec_autofix_prompt') {
+      if (toolName === 'scrdev_autofix_prompt') {
         const report = await runSecurityAudit(projectPath);
-        const promptText = formatAutoFixPrompt(report);
         sendJsonRpc(
           {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [
-                {
-                  type: 'text',
-                  text: promptText,
-                },
-              ],
+              content: [{ type: 'text', text: formatAutoFixPrompt(report) }],
+            },
+          },
+          mode
+        );
+        return;
+      }
+
+      if (toolName === 'scrdev_detect_stack') {
+        const stack = detectProjectStack(path.resolve(projectPath));
+        sendJsonRpc(
+          {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(stack, null, 2) }],
             },
           },
           mode
