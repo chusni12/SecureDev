@@ -9,6 +9,7 @@ import {
 } from './formatters.js';
 import { startSecurityServer } from './server.js';
 import { startMcpStdioServer } from './mcp.js';
+import { startInteractiveMenu } from './interactive.js';
 import type { SecurityPillarId } from './types.js';
 import { SCRDEV_VERSION, normalizePillarId } from './utils.js';
 
@@ -24,6 +25,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     'detect',
     'serve',
     'mcp',
+    'menu',
+    'interactive',
     'help',
     '--help',
     '-h',
@@ -61,6 +64,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       flags.version = true;
     } else if (token === '-h') {
       flags.help = true;
+    } else if (token === '-i') {
+      flags.interactive = true;
     } else {
       positionals.push(token);
     }
@@ -74,6 +79,8 @@ function printHelp(): void {
 Repo: https://github.com/chusni12/SecureDev
 
 Penggunaan:
+  scrdev                        Membuka menu interaktif (pilih mode & paste folder proyek)
+  scrdev menu                   Membuka menu interaktif secara eksplisit (alias: -i)
   scrdev scan [path] [opsi]     Memindai keamanan proyek secara menyeluruh (default: cwd)
   scrdev [path] [opsi]          Sama dengan 'scrdev scan [path]'
   scrdev detect [path] [--json] Mendeteksi stack DB/ORM/Cloud/Framework proyek secara cepat
@@ -96,7 +103,15 @@ Opsi 'scan':
 }
 
 async function main(): Promise<void> {
-  const { command, flags, positionals } = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+
+  // Bare `scrdev` in an interactive terminal opens the guided menu
+  if (rawArgv.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
+    await startInteractiveMenu();
+    return;
+  }
+
+  const { command, flags, positionals } = parseArgs(rawArgv);
 
   if (command === '--version' || command === '-v' || flags.version === true) {
     console.log(SCRDEV_VERSION);
@@ -106,6 +121,11 @@ async function main(): Promise<void> {
   if (command === 'help' || command === '--help' || command === '-h' || flags.help === true) {
     printHelp();
     process.exit(0);
+  }
+
+  if (command === 'menu' || command === 'interactive' || flags.interactive === true) {
+    await startInteractiveMenu();
+    return;
   }
 
   if (command === 'mcp') {

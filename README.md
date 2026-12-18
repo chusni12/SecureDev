@@ -37,6 +37,25 @@ npm link
 
 ## Penggunaan CLI
 
+### Mode Interaktif (Paling Mudah!)
+Cukup ketik `scrdev` di terminal:
+
+```bash
+scrdev
+```
+
+ScrDev akan menampilkan menu pilihan:
+1. **Scan Standar** — Audit lengkap semua DB, Secrets, CVE & Git
+2. **Scan Strict** — Mode ketat sebelum deploy / CI
+3. **AI Auto-Fix Prompt** — Prompt siap tempel ke AI untuk perbaikan otomatis
+4. **Deteksi Stack** — Cek cepat DB, ORM, Cloud & Framework proyek
+5. **Simpan Laporan** — Export laporan ke file Markdown & JSON
+6. **Web Dashboard** — Buka UI visual interaktif di browser
+
+Setelah memilih angka, cukup **copy-paste atau drag-and-drop folder proyek Anda** (tanda kutip PowerShell dibersihkan otomatis).
+
+### Mode Perintah Langsung (Untuk Power User / CI)
+
 ```bash
 # Pindai proyek saat ini atau path tertentu
 scrdev scan "/path/ke/proyek"

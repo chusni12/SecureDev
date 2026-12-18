@@ -10,6 +10,7 @@ import {
   formatMarkdownReport,
   formatTerminalReport,
   runSecurityAudit,
+  sanitizeInputPath,
 } from '../dist/index.js';
 
 function createTempProject(files) {
@@ -354,6 +355,26 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
   const toolNames = lines[1].result.tools.map((t) => t.name);
   assert.deepEqual(toolNames, ['scrdev_scan', 'scrdev_autofix_prompt', 'scrdev_detect_stack']);
   assert.ok(lines[2].result.content[0].text.includes('TypeScript'));
+});
+
+test('Interactive menu sanitizes pasted paths and executes guided flows', () => {
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const cliPath = path.join(rootDir, 'bin', 'scrdev.js');
+
+  assert.equal(sanitizeInputPath(`"${rootDir}"`), rootDir);
+  assert.equal(sanitizeInputPath(`& '${rootDir}'`), rootDir);
+  assert.equal(sanitizeInputPath('   ', rootDir), rootDir);
+
+  // Choose [4] Deteksi Stack -> paste quoted path -> [0] Exit
+  const res = spawnSync(process.execPath, [cliPath, 'menu'], {
+    input: `4\n"${rootDir}"\n0\n`,
+    encoding: 'utf-8',
+  });
+  assert.equal(res.status, 0);
+  assert.ok(res.stdout.includes('Pilih mode audit yang ingin dijalankan'));
+  assert.ok(res.stdout.includes('Di mana letak folder project Anda?'));
+  assert.ok(res.stdout.includes('Stack Detection'));
+  assert.ok(res.stdout.includes('TypeScript'));
 });
 
 test('Self-scan on SecureDev codebase itself passes cleanly without false positives', async () => {
