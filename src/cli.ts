@@ -1,0 +1,164 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { runSecurityAudit } from './scanner.js';
+import {
+  formatAutoFixPrompt,
+  formatMarkdownReport,
+  formatTerminalReport,
+} from './formatters.js';
+import { startSecurityServer } from './server.js';
+import { startMcpStdioServer } from './mcp.js';
+import type { SecurityPillarId } from './types.js';
+
+const VERSION = '1.0.0';
+const VALID_PILLARS = new Set<SecurityPillarId>([
+  'database-rls',
+  'api-secrets',
+  'vulnerable-dependencies',
+  'build-integrity',
+]);
+
+interface ParsedArgs {
+  command: string;
+  flags: Record<string, string | boolean>;
+  positionals: string[];
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  const knownCommands = new Set(['scan', 'serve', 'mcp', 'help', '--help', '-h', '--version', '-v']);
+  let idx = 0;
+  let command = 'scan';
+
+  if (argv[0] && knownCommands.has(argv[0].toLowerCase())) {
+    command = argv[0].toLowerCase();
+    idx = 1;
+  }
+
+  const flags: Record<string, string | boolean> = {};
+  const positionals: string[] = [];
+
+  for (let i = idx; i < argv.length; i++) {
+    const token = argv[i];
+    if (token.startsWith('--')) {
+      const eq = token.indexOf('=');
+      if (eq !== -1) {
+        flags[token.slice(2, eq).toLowerCase()] = token.slice(eq + 1);
+      } else {
+        const key = token.slice(2).toLowerCase();
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith('--')) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (token === '-v') {
+      flags.version = true;
+    } else if (token === '-h') {
+      flags.help = true;
+    } else {
+      positionals.push(token);
+    }
+  }
+
+  return { command, flags, positionals };
+}
+
+function printHelp(): void {
+  console.log(`ArtaSec v${VERSION} — Standalone Pre-Flight & Static Security Scanner
+
+Penggunaan:
+  artasec scan [path] [opsi]    Memindai direktori proyek (default: direktori saat ini)
+  artasec [path] [opsi]         Sama dengan 'artasec scan [path]'
+  artasec serve [--port 4050] [--path <dir>]
+                                Menyalakan Web Dashboard & REST API (/api/security/audit)
+  artasec mcp                   Menjalankan MCP JSON-RPC stdio server
+  artasec --version             Menampilkan versi CLI
+
+Opsi 'scan':
+  --json                        Cetak laporan JSON lengkap ke stdout
+  --prompt                      Cetak prompt Auto-Fix AI siap tempel ke stdout
+  --md <file>                   Simpan laporan Markdown ke <file>
+  --out <file>                  Simpan laporan JSON ke <file>
+  --pillar <id1,id2>            Filter pilar (database-rls,api-secrets,vulnerable-dependencies,build-integrity)
+  --skip-deps                   Lewati npm audit
+  --skip-git-fetch              Lewati git fetch origin
+  --fail-on-critical            Exit code 1 jika terdapat temuan critical
+  --strict                      Exit code 1 jika terdapat temuan critical atau warning
+`);
+}
+
+async function main(): Promise<void> {
+  const { command, flags, positionals } = parseArgs(process.argv.slice(2));
+
+  if (command === '--version' || command === '-v' || flags.version === true) {
+    console.log(VERSION);
+    process.exit(0);
+  }
+
+  if (command === 'help' || command === '--help' || command === '-h' || flags.help === true) {
+    printHelp();
+    process.exit(0);
+  }
+
+  if (command === 'mcp') {
+    startMcpStdioServer();
+    return;
+  }
+
+  if (command === 'serve') {
+    const portRaw = typeof flags.port === 'string' ? parseInt(flags.port, 10) : 4050;
+    const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 4050;
+    const targetPath = typeof flags.path === 'string' ? flags.path : positionals[0] || process.cwd();
+    startSecurityServer({ port, defaultPath: targetPath });
+    return;
+  }
+
+  // Default: scan
+  const targetPath = positionals[0] || (typeof flags.path === 'string' ? flags.path : process.cwd());
+  const rawPillar = typeof flags.pillar === 'string' ? flags.pillar : '';
+  const pillars = rawPillar
+    .split(',')
+    .map((p) => p.trim() as SecurityPillarId)
+    .filter((p) => VALID_PILLARS.has(p));
+
+  const report = await runSecurityAudit(targetPath, {
+    pillars: pillars.length > 0 ? pillars : undefined,
+    skipDeps: flags['skip-deps'] === true,
+    skipGitFetch: flags['skip-git-fetch'] === true,
+  });
+
+  if (typeof flags.out === 'string') {
+    const outPath = path.resolve(flags.out);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, JSON.stringify(report, null, 2), 'utf-8');
+  }
+
+  if (typeof flags.md === 'string') {
+    const mdPath = path.resolve(flags.md);
+    fs.mkdirSync(path.dirname(mdPath), { recursive: true });
+    fs.writeFileSync(mdPath, formatMarkdownReport(report), 'utf-8');
+  }
+
+  if (flags.json === true) {
+    console.log(JSON.stringify(report, null, 2));
+  } else if (flags.prompt === true) {
+    console.log(formatAutoFixPrompt(report));
+  } else {
+    console.log(formatTerminalReport(report));
+  }
+
+  if (flags.strict === true && report.overallStatus !== 'passed') {
+    process.exit(1);
+  }
+  if (flags['fail-on-critical'] === true && report.overallStatus === 'failed') {
+    process.exit(1);
+  }
+}
+
+main().catch((err: unknown) => {
+  const message = err instanceof Error ? err.message : String(err);
+  console.error(`[ArtaSec Error] ${message}`);
+  process.exit(1);
+});

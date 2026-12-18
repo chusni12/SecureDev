@@ -1,0 +1,27 @@
+{
+  "name": "artasec",
+  "version": "1.0.0",
+  "description": "ArtaSec - Standalone Pre-Flight & Static Security Scanner (CLI, Web Dashboard, MCP Server & Node SDK)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "artasec": "./bin/artasec.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "scan": "node ./bin/artasec.js scan",
+    "serve": "node ./bin/artasec.js serve",
+    "mcp": "node ./bin/artasec.js mcp"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.5",
+    "typescript": "^5.6.3"
+  }
+}
