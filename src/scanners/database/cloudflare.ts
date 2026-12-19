@@ -8,6 +8,7 @@ import {
   CODE_EXTS,
   DEFAULT_EXCLUDE_DIRS,
   getLineNumber,
+  isSafeSqlPlaceholderInterpolation,
   isTestOrFixtureFile,
   readFileSafe,
   walkFiles,
@@ -148,8 +149,11 @@ export async function scanCloudflare(targetDir: string): Promise<SubScannerResul
       /\b(?:env\.[A-Za-z0-9_]+|d1|db)\s*\.\s*(?:prepare|exec)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/g;
     let m: RegExpExecArray | null;
     while ((m = d1SqliRegex.exec(content)) !== null) {
-      // Ensure the template string looks like SQL
-      if (/\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|WITH|REPLACE)\b/i.test(m[0])) {
+      // Ensure the template string looks like SQL and is not purely safe `?` placeholder expansion
+      if (
+        /\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|WITH|REPLACE)\b/i.test(m[0]) &&
+        !isSafeSqlPlaceholderInterpolation(content, m[0], m.index)
+      ) {
         const line = getLineNumber(content, m.index);
         findings.push({
           id: `cf-d1-sqli-${path.basename(relFile)}-${line}`,

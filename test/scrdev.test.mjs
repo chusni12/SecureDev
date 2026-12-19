@@ -330,7 +330,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.5.0');
+  assert.equal(ver.stdout.trim(), '2.5.1');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -867,6 +867,49 @@ test('v2.5.0 rules detect Cloudflare R2 unfiltered proxy & missing nosniff/CSP, 
     const fixedReport = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
     assert.equal(fixedReport.overallStatus, 'passed', JSON.stringify(fixedReport.pillars.flatMap((p) => p.findings), null, 2));
     assert.equal(fixedReport.overallScore, 100);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('v2.5.1 ignores safe dynamic IN (${placeholders}) while still catching real D1/SQL interpolation', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { hono: '^4.7.0' }, devDependencies: { wrangler: '^4.0.0' } }),
+    'wrangler.toml': `
+      name = "d1-safe-app"
+      [[d1_databases]]
+      binding = "DB"
+      database_name = "app"
+    `,
+    'functions/api/feed.js': `
+      export async function load(env, ids, myUserId) {
+        const ph = ids.map(() => '?').join(',');
+        await env.DB.prepare(\`SELECT * FROM posts WHERE user_id = ? AND id IN (\${ph})\`).bind(myUserId, ...ids).all();
+        await env.DB.prepare(\`SELECT * FROM tags WHERE id IN (\${ids.map(() => '?').join(',')})\`).bind(...ids).all();
+      }
+    `,
+  });
+
+  try {
+    const safeReport = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(safeReport.overallStatus, 'passed', JSON.stringify(safeReport.pillars.flatMap((p) => p.findings), null, 2));
+    assert.equal(safeReport.overallScore, 100);
+
+    // Mixing a safe placeholder with an unsafe interpolated value MUST still trigger CRITICAL SQLi
+    fs.writeFileSync(
+      path.join(dir, 'functions/api/feed.js'),
+      `
+        export async function load(env, ids, sortCol) {
+          const ph = ids.map(() => '?').join(',');
+          await env.DB.prepare(\`SELECT * FROM posts WHERE id IN (\${ph}) ORDER BY \${sortCol}\`).bind(...ids).all();
+        }
+      `,
+      'utf-8'
+    );
+    const unsafeReport = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(unsafeReport.overallStatus, 'failed');
+    const ids = unsafeReport.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('cf-d1-sqli-')), `expected cf-d1-sqli in ${ids.join(', ')}`);
   } finally {
     cleanup(dir);
   }

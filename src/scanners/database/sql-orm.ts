@@ -6,6 +6,7 @@ import {
   CODE_EXTS,
   DEFAULT_EXCLUDE_DIRS,
   getLineNumber,
+  isSafeSqlPlaceholderInterpolation,
   isTestOrFixtureFile,
   readFileSafe,
   walkFiles,
@@ -109,6 +110,9 @@ export async function scanSqlAndOrm(
     while ((m = genericSqliRegex.exec(content)) !== null) {
       // Skip if this is explicitly a Cloudflare D1 .prepare/.exec (handled by cloudflare scanner)
       if (/\benv\.[A-Za-z0-9_]+\.exec\s*\(/.test(content.slice(Math.max(0, m.index - 25), m.index + 20))) {
+        continue;
+      }
+      if (isSafeSqlPlaceholderInterpolation(content, m[0], m.index)) {
         continue;
       }
       const line = getLineNumber(content, m.index);

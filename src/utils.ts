@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { SecurityPillarId, SecurityPillarInput } from './types.js';
 
-export const SCRDEV_VERSION = '2.5.0';
+export const SCRDEV_VERSION = '2.5.1';
 
 export const DEFAULT_EXCLUDE_DIRS = new Set([
   'node_modules',
@@ -807,6 +807,51 @@ export function isSensitivePrivateTable(tableName: string): boolean {
 
 export function stripSqlSingleQuotedLiterals(sql: string): string {
   return sql.replace(/'(?:''|[^'])*'/g, "''");
+}
+
+const SAFE_INLINE_PLACEHOLDER_EXPR_RE =
+  /^(?:[a-zA-Z0-9_?.$[\]()\s]+\.(?:map\s*\(\s*(?:\([^)]*\)|[a-zA-Z0-9_$]+)\s*=>\s*(?:['"]\?['"]|`\$\$\{[^}]+\}`)\s*\)|fill\s*\(\s*['"]\?['"]\s*\))\s*\.join\s*\(\s*['"]\s*,\s*['"]\s*\)|new\s+Array\s*\([^)]+\)\.fill\s*\(\s*['"]\?['"]\s*\)\.join\s*\(\s*['"]\s*,\s*['"]\s*\)|Array(?:\.from)?\s*\([^)]+\)\.(?:fill\s*\(\s*['"]\?['"]\s*\)|map\s*\([^)]*=>\s*['"]\?['"]\s*\))\.join\s*\(\s*['"]\s*,\s*['"]\s*\))$/;
+
+/**
+ * Returns true ONLY when every `${...}` interpolation inside a SQL template literal
+ * is a proven safe parameterized placeholder list (`?` / `$1,$2` via `.map(() => '?').join(',')`
+ * or `.fill('?').join(',')`), never a raw value or identifier.
+ */
+export function isSafeSqlPlaceholderInterpolation(
+  fullFileContent: string,
+  sqlMatchText: string,
+  matchIndex: number
+): boolean {
+  const exprs: string[] = [];
+  const interpRe = /\$\{([^}]+)\}/g;
+  let im: RegExpExecArray | null;
+  while ((im = interpRe.exec(sqlMatchText)) !== null) {
+    exprs.push(im[1].trim());
+  }
+  if (exprs.length === 0) return false;
+
+  const lookbehind = fullFileContent.slice(Math.max(0, matchIndex - 1500), matchIndex);
+
+  for (const expr of exprs) {
+    if (SAFE_INLINE_PLACEHOLDER_EXPR_RE.test(expr)) continue;
+    if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(expr)) {
+      const declRe = new RegExp(
+        `(?:const|let|var)\\s+${expr}\\s*=\\s*([^;\\n]+)`,
+        'g'
+      );
+      let lastAssigned = '';
+      let dm: RegExpExecArray | null;
+      while ((dm = declRe.exec(lookbehind)) !== null) {
+        lastAssigned = dm[1].trim();
+      }
+      if (lastAssigned && SAFE_INLINE_PLACEHOLDER_EXPR_RE.test(lastAssigned)) {
+        continue;
+      }
+    }
+    return false;
+  }
+
+  return true;
 }
 
 export function parseDisabledJwtEdgeFunctions(tomlContent: string): Set<string> {
