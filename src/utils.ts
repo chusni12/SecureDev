@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { SecurityPillarId, SecurityPillarInput } from './types.js';
 
-export const SCRDEV_VERSION = '2.3.0';
+export const SCRDEV_VERSION = '2.4.0';
 
 export const DEFAULT_EXCLUDE_DIRS = new Set([
   'node_modules',

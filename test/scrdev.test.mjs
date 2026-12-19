@@ -330,7 +330,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.3.0');
+  assert.equal(ver.stdout.trim(), '2.4.0');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -562,6 +562,145 @@ test('v2.3.0 rules detect raw_user_meta_data auth bypass, balance race RPC, JSON
     assert.ok(!fixedIds.some((id) => id.startsWith('db-rpc-balance-race-')));
     assert.ok(!fixedIds.some((id) => id.startsWith('web-xss-jsonld-breakout-')));
     assert.ok(!fixedIds.some((id) => id.startsWith('crypto-weak-math-random-')));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('v2.4.0 rules detect negative-price minting, BOLA RPC, orphaned overloads, fail-open auth, JWT override, URL pollution & backslash redirect', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { '@supabase/supabase-js': '^2.90.0', react: '^19.0.0' } }),
+    'supabase/migrations/001_v24_vuln.sql': `
+      CREATE TABLE public.profiles (user_id uuid primary key, kuas_balance int default 0);
+      ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+      CREATE OR REPLACE FUNCTION public.purchase_item_v24(p_item text, p_price numeric)
+      RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+      BEGIN
+        UPDATE public.profiles SET kuas_balance = kuas_balance - p_price WHERE user_id = auth.uid() AND kuas_balance >= p_price;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION public.process_vip_v24(p_user_id uuid, p_artist uuid)
+      RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+      BEGIN
+        UPDATE public.profiles SET kuas_balance = kuas_balance - 50 WHERE user_id = p_user_id AND kuas_balance >= 50;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION public.purchase_item_v24(p_item text, p_price numeric, p_extra text)
+      RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+      BEGIN
+        IF p_price IS NULL OR p_price <= 0 THEN RAISE EXCEPTION 'invalid'; END IF;
+        UPDATE public.profiles SET kuas_balance = kuas_balance - p_price WHERE user_id = auth.uid() AND kuas_balance >= p_price;
+      END;
+      $$;
+    `,
+    'supabase/functions/pay/index.ts': `
+      export function checkKey(expected: string) {
+        if (!expected) return { ok: true };
+        return { ok: false };
+      }
+      export async function handler(req: Request, supabaseUrl: string, supabaseServiceKey: string, orderId: string) {
+        const authHeader = req.headers.get('Authorization')!;
+        const sb = createClient(supabaseUrl, supabaseServiceKey, { global: { headers: { Authorization: authHeader } } });
+        await fetch(\`https://api.paypal.com/v2/checkout/orders/\${orderId}\`);
+        return sb;
+      }
+    `,
+    'src/redirect.ts': `
+      export function saveReturn(returnUrl: string | null) {
+        if (returnUrl?.startsWith("/") && !returnUrl.startsWith("//")) {
+          return returnUrl;
+        }
+        return "/";
+      }
+    `,
+  });
+
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('db-rpc-bola-unverified-user-param-')), `missing bola in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('db-rpc-orphaned-overload-')), `missing overload in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('auth-fail-open-secret-')), `missing fail-open in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('supabase-service-client-jwt-override-')), `missing jwt-override in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('web-ssrf-unencoded-url-param-')), `missing url-param in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('web-open-redirect-backslash-')), `missing backslash-redirect in ${ids.join(', ')}`);
+
+    // Dedicated negative-price minting check (single signature without > 0 guard)
+    const mintDir = createTempProject({
+      'package.json': JSON.stringify({ dependencies: { '@supabase/supabase-js': '^2.90.0' } }),
+      'supabase/migrations/001_mint.sql': `
+        CREATE TABLE public.profiles (user_id uuid primary key, kuas_balance int default 0);
+        ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+        CREATE OR REPLACE FUNCTION public.buy_item(p_item text, p_price numeric)
+        RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+        BEGIN
+          UPDATE public.profiles SET kuas_balance = kuas_balance - p_price WHERE user_id = auth.uid() AND kuas_balance >= p_price;
+        END;
+        $$;
+      `,
+    });
+    try {
+      const mintReport = await runSecurityAudit(mintDir, { skipDeps: true, skipGitFetch: true });
+      const mintIds = mintReport.pillars.flatMap((p) => p.findings).map((f) => f.id);
+      assert.ok(mintIds.some((id) => id.startsWith('db-rpc-negative-price-mint-')), `missing negative-price-mint in ${mintIds.join(', ')}`);
+    } finally {
+      cleanup(mintDir);
+    }
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('v2.4.0 Stack Freshness detects deprecated SDKs, EOL frameworks/Docker, legacy Deno Edge imports, and prereleases', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({
+      engines: { node: '>=18.0.0' },
+      dependencies: {
+        '@google/generative-ai': '^0.24.1',
+        'aws-sdk': '^2.1600.0',
+        react: '^17.0.2',
+        vite: '^4.5.0',
+        nitro: '3.0.260603-beta',
+      },
+    }),
+    'supabase/functions/demo/index.ts': `
+      import "https://deno.land/x/xhr@0.1.0/mod.ts";
+      import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+      import { createClient } from "https://esm.sh/@supabase/supabase-js@2.38.4";
+      serve(() => new Response(String(typeof createClient)));
+    `,
+    Dockerfile: `
+FROM node:18-alpine
+USER node
+CMD ["node", "index.js"]
+`,
+  });
+
+  try {
+    const stack = detectProjectStack(dir);
+    assert.ok(stack.freshness);
+    assert.equal(stack.freshness.status, 'outdated');
+    const fIds = stack.freshness.items.map((i) => i.id);
+    assert.ok(fIds.includes('freshness-deprecated--google-generative-ai'));
+    assert.ok(fIds.includes('freshness-deprecated-aws-sdk'));
+    assert.ok(fIds.includes('freshness-eol-react'));
+    assert.ok(fIds.includes('freshness-eol-vite'));
+    assert.ok(fIds.includes('freshness-eol-node-engine'));
+    assert.ok(fIds.includes('freshness-prerelease-nitro'));
+    assert.ok(fIds.includes('freshness-deno-std-legacy'));
+    assert.ok(fIds.includes('freshness-deno-supabase-js-outdated'));
+    assert.ok(fIds.includes('freshness-deno-xhr-polyfill'));
+    assert.ok(fIds.some((id) => id.startsWith('freshness-docker-eol-docker-node-js-18')));
+
+    // Verify full scan surfaces freshness findings under vulnerable-dependencies pillar
+    const report = await runSecurityAudit(dir, { pillars: ['vulnerable-dependencies'], skipGitFetch: true });
+    const depIds = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(depIds.includes('freshness-deprecated--google-generative-ai'));
+    assert.ok(depIds.includes('freshness-deno-std-legacy'));
   } finally {
     cleanup(dir);
   }

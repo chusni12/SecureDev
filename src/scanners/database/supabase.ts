@@ -150,6 +150,82 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     line: number;
   }
 
+  interface NegativePriceMintState {
+    name: string;
+    param: string;
+    column: string;
+    file: string;
+    line: number;
+  }
+
+  interface BolaRpcState {
+    name: string;
+    param: string;
+    file: string;
+    line: number;
+  }
+
+  interface OverloadSignatureState {
+    sig: string;
+    file: string;
+    line: number;
+  }
+
+  function normalizeSqlParamSignature(rawParams: string): string {
+    const trimmed = rawParams.trim();
+    if (!trimmed) return '()';
+    const parts: string[] = [];
+    let depth = 0;
+    let current = '';
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      if (ch === ',' && depth === 0) {
+        parts.push(current.trim());
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    if (current.trim()) parts.push(current.trim());
+
+    const types = parts
+      .map((p) => {
+        // Strip DEFAULT / := value
+        let cleaned = p.replace(/\s+(?:DEFAULT|:=)[\s\S]*$/i, '').trim();
+        // Strip IN / OUT / INOUT / VARIADIC mode
+        cleaned = cleaned.replace(/^(?:IN|OUT|INOUT|VARIADIC)\s+/i, '').trim();
+        const tokens = cleaned.split(/\s+/).filter(Boolean);
+        if (tokens.length === 0) return '';
+        // If multi-token and first token is not a SQL multi-word type keyword, drop param name
+        const typeStartKeywords = new Set([
+          'double', 'character', 'time', 'timestamp', 'bit', 'numeric', 'decimal',
+          'integer', 'int', 'int4', 'int8', 'bigint', 'smallint', 'text', 'varchar',
+          'uuid', 'boolean', 'bool', 'json', 'jsonb', 'bytea', 'date', 'interval', 'real', 'float',
+        ]);
+        const typeTokens =
+          tokens.length >= 2 && !typeStartKeywords.has(tokens[0].toLowerCase().replace(/\[.*\]$/, ''))
+            ? tokens.slice(1)
+            : tokens;
+        const normType = typeTokens
+          .join(' ')
+          .toLowerCase()
+          .replace(/\(\s*\d+(?:\s*,\s*\d+)?\s*\)/g, '')
+          .replace(/^int4$/, 'integer')
+          .replace(/^int$/, 'integer')
+          .replace(/^int8$/, 'bigint')
+          .replace(/^bool$/, 'boolean')
+          .replace(/^character varying$/, 'varchar')
+          .replace(/^timestamp with time zone$/, 'timestamptz')
+          .trim();
+        return normType;
+      })
+      .filter(Boolean);
+
+    return `(${types.join(', ')})`;
+  }
+
   const tables = new Map<string, TableRlsState>();
   const activePolicies = new Map<string, PolicyState>();
   const secDefinerFunctions = new Map<string, SecurityDefinerFnState>();
@@ -161,6 +237,9 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
   const privilegedRpcMap = new Map<string, PrivilegedRpcState>();
   const authMetaBypassMap = new Map<string, AuthMetaBypassState>();
   const balanceRaceRpcMap = new Map<string, BalanceRaceRpcState>();
+  const negativePriceMintMap = new Map<string, NegativePriceMintState>();
+  const bolaRpcMap = new Map<string, BolaRpcState>();
+  const secDefinerOverloads = new Map<string, Map<string, OverloadSignatureState>>();
   const revokedFromPublicSet = new Set<string>();
 
   for (const filePath of sqlFiles) {
@@ -453,11 +532,27 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
 
         // 8D. Balance/Wallet deduction in SECURITY DEFINER RPC without FOR UPDATE lock or atomic WHERE balance >= guard
         const isTriggerFn = /\bRETURNS\s+trigger\b/i.test(outerAttr);
+        const rawParamList = extractBalancedParenExpr(outerAttr, new RegExp(`${normFn.table.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i')) || '';
+        const normSig = normalizeSqlParamSignature(rawParamList);
+
+        // Track active SECURITY DEFINER function signatures to catch orphaned overloads
+        if (isSecDefiner && !isTriggerFn) {
+          let sigMap = secDefinerOverloads.get(normFn.full);
+          if (!sigMap) {
+            sigMap = new Map<string, OverloadSignatureState>();
+            secDefinerOverloads.set(normFn.full, sigMap);
+          }
+          sigMap.set(normSig, { sig: normSig, file: relFile, line: stmt.startLine });
+        } else if (!isSecDefiner) {
+          secDefinerOverloads.get(normFn.full)?.delete(normSig);
+        }
+
         const balanceDeductMatch = sql.match(
-          /\bSET\b[\s\S]{0,220}?\b(kuas_balance|available_balance|wallet_balance|balance|points|credits)\s*=\s*(?:COALESCE\s*\(\s*)?\1\s*-/i
+          /\bSET\b[\s\S]{0,220}?\b(kuas_balance|available_balance|wallet_balance|balance|total_points|points|credits)\s*=\s*(?:COALESCE\s*\(\s*)?\1\s*-\s*([a-zA-Z_][a-zA-Z0-9_]*)/i
         );
         if (isSecDefiner && !isTriggerFn && balanceDeductMatch) {
           const col = balanceDeductMatch[1];
+          const deductedExpr = balanceDeductMatch[2];
           const hasForUpdateLock = /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b/i.test(sql);
           const hasAtomicBalanceGuard = new RegExp(
             `(?:WHERE|AND)[\\s\\S]{0,160}?(?:COALESCE\\s*\\(\\s*)?\\b${col}\\b[\\s\\S]{0,30}?>=`,
@@ -473,24 +568,85 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
           } else {
             balanceRaceRpcMap.delete(normFn.full);
           }
+
+          // 8E. Negative client price/amount minting: subtracting client param directly from balance/points without > 0 check
+          const isClientPriceParam =
+            /^(?:p_|_)?(?:price|amount|cost|fee|kuas_amount|kuasku_cost|points|qty|quantity)$/i.test(deductedExpr) &&
+            new RegExp(`\\b${deductedExpr}\\b`, 'i').test(rawParamList);
+          if (isClientPriceParam) {
+            const hasPositiveCheck = new RegExp(
+              `\\b${deductedExpr}\\b\\s*(?:<=\\s*0|<\\s*(?:[1-9]\\d*|v_min[a-z0-9_]*|min_[a-z0-9_]*)|>\\s*0|>=\\s*(?:[1-9]\\d*|v_min[a-z0-9_]*|min_[a-z0-9_]*))|\\b(?:ABS|GREATEST)\\s*\\(\\s*[^)]*\\b${deductedExpr}\\b`,
+              'i'
+            ).test(sql);
+            if (!hasPositiveCheck) {
+              negativePriceMintMap.set(normFn.full, {
+                name: normFn.full,
+                param: deductedExpr,
+                column: col,
+                file: relFile,
+                line: stmt.startLine,
+              });
+            } else {
+              negativePriceMintMap.delete(normFn.full);
+            }
+          } else {
+            negativePriceMintMap.delete(normFn.full);
+          }
         } else {
           balanceRaceRpcMap.delete(normFn.full);
+          negativePriceMintMap.delete(normFn.full);
+        }
+
+        // 8F. Cross-user BOLA/IDOR: SECURITY DEFINER payment/wallet/private-account RPC taking p_user_id without auth.uid()/is_admin check
+        const userParamMatch = rawParamList.match(/\b(p_user_id|target_user_id|_user_id)\b/i);
+        const isSensitiveUserRpc =
+          /^(?:process|purchase|spend|deduct|withdraw|cancel|redeem|use|claim|update|delete)_|^get_[a-z0-9_]*(?:balance|voucher|wallet|private|payment|withdraw|kuas|points)/i.test(
+            normFn.table
+          );
+        if (isSecDefiner && !isTriggerFn && userParamMatch && isSensitiveUserRpc) {
+          const hasAuthOwnershipGuard = /(?:\bauth\.uid\s*\(|\bis_admin\s*\(|\bcurrent_user\b|\bauth\.role\s*\()/i.test(sql);
+          if (!hasAuthOwnershipGuard) {
+            bolaRpcMap.set(normFn.full, {
+              name: normFn.full,
+              param: userParamMatch[1],
+              file: relFile,
+              line: stmt.startLine,
+            });
+          } else {
+            bolaRpcMap.delete(normFn.full);
+          }
+        } else {
+          bolaRpcMap.delete(normFn.full);
         }
         continue;
       }
 
       // 8A. DROP FUNCTION
       const dropFnMatch = sql.match(
-        /^DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)/i
+        /^DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)(?:\s*\(([^)]*)\))?/i
       );
       if (dropFnMatch) {
         const normFn = normalizeSqlTableName(dropFnMatch[1]);
-        secDefinerFunctions.delete(normFn.full);
-        triggerSafetyMap.delete(normFn.full);
-        triggerSecDefinerAuthUidMap.delete(normFn.full);
-        privilegedRpcMap.delete(normFn.full);
-        authMetaBypassMap.delete(normFn.full);
-        balanceRaceRpcMap.delete(normFn.full);
+        if (dropFnMatch[2] !== undefined) {
+          const droppedSig = normalizeSqlParamSignature(dropFnMatch[2]);
+          const sigMap = secDefinerOverloads.get(normFn.full);
+          if (sigMap) {
+            sigMap.delete(droppedSig);
+            if (sigMap.size === 0) secDefinerOverloads.delete(normFn.full);
+          }
+        } else {
+          secDefinerOverloads.delete(normFn.full);
+        }
+        if (!secDefinerOverloads.has(normFn.full)) {
+          secDefinerFunctions.delete(normFn.full);
+          triggerSafetyMap.delete(normFn.full);
+          triggerSecDefinerAuthUidMap.delete(normFn.full);
+          privilegedRpcMap.delete(normFn.full);
+          authMetaBypassMap.delete(normFn.full);
+          balanceRaceRpcMap.delete(normFn.full);
+          negativePriceMintMap.delete(normFn.full);
+          bolaRpcMap.delete(normFn.full);
+        }
         continue;
       }
 
@@ -792,6 +948,66 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     penalty += 15;
   }
 
+  for (const npm of negativePriceMintMap.values()) {
+    findings.push({
+      id: `db-rpc-negative-price-mint-${npm.name.replace(/[^a-z0-9]+/gi, '-')}`,
+      category: 'database-security',
+      provider: 'supabase',
+      cwe: 'CWE-20',
+      level: 'critical',
+      title: `[Supabase] Potensi Cetak Saldo via Harga/Nominal Negatif di RPC '${npm.name}'`,
+      detail: `Fungsi SECURITY DEFINER pada ${npm.file}:${npm.line} mengurangi kolom '${npm.column}' langsung memakai parameter client '${npm.param}' tanpa validasi \`${npm.param} > 0\`. Mengirim nilai negatif (misal \`-1000000\`) akan mencetak saldo/poin gratis.`,
+      file: npm.file,
+      line: npm.line,
+      remediation: `Abaikan harga dari client dan hitung dari katalog/tabel DB di sisi server, atau wajibkan validasi \`IF ${npm.param} IS NULL OR ${npm.param} <= 0 THEN RAISE EXCEPTION 'Invalid amount'; END IF;\`.`,
+    });
+    hasCritical = true;
+    penalty += 35;
+  }
+
+  let bolaRpcCount = 0;
+  for (const bola of bolaRpcMap.values()) {
+    if (!revokedFromPublicSet.has(bola.name)) {
+      bolaRpcCount++;
+      findings.push({
+        id: `db-rpc-bola-unverified-user-param-${bola.name.replace(/[^a-z0-9]+/gi, '-')}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-639',
+        level: 'critical',
+        title: `[Supabase] Potensi BOLA/IDOR pada RPC '${bola.name}' (Parameter '${bola.param}' Tanpa Cek auth.uid())`,
+        detail: `Fungsi SECURITY DEFINER pada ${bola.file}:${bola.line} menerima '${bola.param}' tanpa memeriksa \`auth.uid()\`/\`is_admin()\` dan belum di-REVOKE dari PUBLIC, sehingga user lain/anon dapat mengintip atau menguras akun korban.`,
+        file: bola.file,
+        line: bola.line,
+        remediation: `Wajibkan \`IF auth.uid() IS NULL OR (${bola.param} IS DISTINCT FROM auth.uid() AND NOT public.is_admin(auth.uid())) THEN RAISE EXCEPTION 'Forbidden'; END IF;\` serta \`REVOKE ALL FROM PUBLIC, anon;\`.`,
+      });
+      hasCritical = true;
+      penalty += 35;
+    }
+  }
+
+  const benignOverloadAllowlist = new Set(['public.is_admin', 'public.has_role', 'public.get_user_role']);
+  for (const [fnName, sigMap] of secDefinerOverloads.entries()) {
+    if (sigMap.size >= 2 && !benignOverloadAllowlist.has(fnName)) {
+      const sigs = Array.from(sigMap.values());
+      const latest = sigs[sigs.length - 1];
+      findings.push({
+        id: `db-rpc-orphaned-overload-${fnName.replace(/[^a-z0-9]+/gi, '-')}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-284',
+        level: 'warning',
+        title: `[Supabase] Function Overload Ganda Aktif pada RPC '${fnName}' (${sigMap.size} signature)`,
+        detail: `Fungsi SECURITY DEFINER '${fnName}' memiliki ${sigMap.size} overload aktif (${sigs.map((s) => `${s.sig} @ ${s.file}:${s.line}`).join(' | ')}). Di PostgreSQL, overload lama tidak otomatis tertimpa dan bisa tetap dipanggil penyerang untuk bypass pengamanan terbaru.`,
+        file: latest.file,
+        line: latest.line,
+        remediation: `Audit semua signature '${fnName}' dan jalankan \`DROP FUNCTION IF EXISTS ${fnName}(<signature_lama>);\` untuk overload yang sudah tidak dipakai.`,
+      });
+      hasWarning = true;
+      penalty += 10;
+    }
+  }
+
   const allColumnRegressions = [...columnRegressionFindings, ...viewColumnRegressions.values()];
   for (const cr of allColumnRegressions) {
     findings.push({
@@ -872,6 +1088,8 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     dangerousPolicyCount === 0 &&
     unrevokedRpcCount === 0 &&
     authMetaBypassMap.size === 0 &&
+    negativePriceMintMap.size === 0 &&
+    bolaRpcCount === 0 &&
     allColumnRegressions.length === 0
   ) {
     findings.push({

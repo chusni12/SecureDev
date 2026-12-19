@@ -9,6 +9,11 @@ import type {
   StackProfile,
 } from '../types.js';
 import { clampScore } from '../utils.js';
+import {
+  buildStackFreshnessFindings,
+  checkLiveOutdatedDependencies,
+  inspectStackFreshnessOffline,
+} from './stack-freshness.js';
 
 const execAsync = promisify(exec);
 
@@ -191,17 +196,38 @@ export async function auditDependencies(
     score = 92;
   }
 
+  // Also evaluate Stack Freshness (deprecated SDKs, EOL runtimes/Docker/Deno pins, & live major-version lag)
+  const offlineFreshness = stack.freshness || inspectStackFreshnessOffline(targetDir);
+  const liveOutdated = await checkLiveOutdatedDependencies(targetDir, stack);
+  const freshnessResult = buildStackFreshnessFindings(offlineFreshness, liveOutdated);
+  if (freshnessResult.findings.length > 0) {
+    findings.push(...freshnessResult.findings);
+    if (freshnessResult.warningCount > 0) {
+      if (status === 'passed') status = 'warning';
+      score = Math.min(score, Math.max(60, 100 - freshnessResult.warningCount * 8));
+    }
+  } else {
+    findings.push({
+      id: 'freshness-stack-up-to-date',
+      category: 'vulnerable-dependencies',
+      provider: 'stack-freshness',
+      level: 'info',
+      title: '[Stack Freshness] Stack & Runtime Inti Terpantau Mutakhir',
+      detail: 'Tidak terdeteksi SDK deprecated, runtime/base image EOL, maupun ketertinggalan versi major pada stack inti.',
+    });
+  }
+
   return {
     id: 'vulnerable-dependencies',
-    name: 'Dependensi Rentan (CVE Audit)',
-    description: `Pemeriksaan CVE pada dependensi produksi (${pmLabel})`,
+    name: 'Dependensi & Kesegaran Stack (CVE + Freshness)',
+    description: `Pemeriksaan CVE, SDK deprecated, runtime EOL & ketertinggalan versi (${pmLabel})`,
     status,
     score: clampScore(score),
     summary:
       status === 'passed'
-        ? `0 kerentanan kritis terdeteksi pada dependensi produksi (${pmLabel}).`
+        ? `0 kerentanan kritis & tidak ada stack EOL/deprecated terdeteksi (${pmLabel}).`
         : status === 'warning'
-        ? `Ditemukan peringatan kerentanan tingkat tinggi/non-blocking pada dependensi (${pmLabel}).`
+        ? `Ditemukan peringatan kerentanan atau stack/SDK tertinggal/deprecated (${pmLabel}).`
         : `Ditemukan kerentanan kritis pada dependensi produksi (${pmLabel}) yang harus segera ditambal.`,
     findings,
     durationMs: Date.now() - startTime,

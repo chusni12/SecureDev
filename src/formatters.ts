@@ -29,11 +29,24 @@ export function formatStackSummary(stack: StackProfile): string {
   return parts.length > 0 ? parts.join(' | ') : 'Generic / Universal';
 }
 
+export function formatStackFreshnessSummary(stack: StackProfile): string {
+  const f = stack.freshness;
+  if (!f) return 'UNKNOWN';
+  if (f.status === 'up-to-date') return 'UP-TO-DATE (0 deprecated/EOL)';
+  if (f.status === 'review') return `PERLU REVIEW (${f.infoCount} catatan pra-rilis/legacy)`;
+  return `TERTINGGAL / OUTDATED (${f.warningCount} deprecated/EOL${f.infoCount > 0 ? `, ${f.infoCount} info` : ''})`;
+}
+
 export function formatTerminalReport(report: SecurityAuditReport): string {
   const lines: string[] = [];
   lines.push(`${ANSI.bold}=== ScrDev v${report.version} — UNIVERSAL SECURITY AUDIT REPORT ===${ANSI.reset}`);
   lines.push(`Project     : ${ANSI.cyan}${report.projectPath}${ANSI.reset}`);
   lines.push(`Stack       : ${formatStackSummary(report.detectedStack)}`);
+  if (report.detectedStack.freshness) {
+    const f = report.detectedStack.freshness;
+    const fColor = f.status === 'up-to-date' ? ANSI.green : f.status === 'review' ? ANSI.cyan : ANSI.yellow;
+    lines.push(`Freshness   : ${fColor}${formatStackFreshnessSummary(report.detectedStack)}${ANSI.reset}`);
+  }
   lines.push(`Timestamp   : ${report.timestamp}`);
   lines.push(
     `Overall     : ${statusLabel(report.overallStatus)} | Score: ${ANSI.bold}${report.overallScore}/100${ANSI.reset} | Can Deploy: ${
@@ -95,6 +108,9 @@ export function formatMarkdownReport(report: SecurityAuditReport): string {
   lines.push('');
   lines.push(`- **Project:** \`${report.projectPath}\``);
   lines.push(`- **Detected Stack:** ${formatStackSummary(report.detectedStack)}`);
+  if (report.detectedStack.freshness) {
+    lines.push(`- **Stack Freshness:** ${formatStackFreshnessSummary(report.detectedStack)}`);
+  }
   lines.push(`- **Timestamp:** \`${report.timestamp}\``);
   lines.push(`- **Overall Status:** \`${report.overallStatus.toUpperCase()}\``);
   lines.push(`- **Overall Score:** **${report.overallScore}/100**`);

@@ -84,3 +84,8 @@ Playbook ini disuntikkan otomatis oleh **ScrDev v2.3.0+** ke dalam prompt Deep-A
 | 8 | `Math.random()` untuk password / token / secret | Kredensial bisa ditebak | Gunakan `crypto.getRandomValues` / `crypto.randomBytes` |
 | 9 | Prefix upload vs download signed-URL tidak sinkron | Bypass paywall konten privat | Samakan prefix/regex + hapus fallback ke URL CDN publik saat `403` |
 | 10 | Raw SQL / ILIKE / NoSQL operator dari input user | SQLi / NoSQLi / wildcard DoS | Parameterized query, escape `%`/`_`, dan validasi skema ketat (Zod) |
+| 11 | `fetch(\`.../orders/\${orderId}\`)` tanpa regex/`encodeURIComponent` | Replay infinite credit (`ID?r=1` / `0xhash&x=1`) | Validasi regex ketat + `encodeURIComponent` + kunci idempotensi pada ID kanonik dari respons provider |
+| 12 | Webhook out-of-order tanpa `.eq('status', 'pending')` & `fraud_status` | Downgrade `completed->pending` (double credit) / lolos FDS `challenge` | Guard transisi hanya dari `pending` + wajib `fraud_status === 'accept'` saat `capture` |
+| 13 | Secret/API key fail-open (`if (!key) return { ok: true }`) | Endpoint privat terbuka publik saat env kosong | Wajib fail-closed (`500`/`401`) ketika secret tidak terkonfigurasi |
+| 14 | `createClient(url, serviceKey, { global: { headers: { Authorization } } })` | Menurunkan client admin menjadi role `authenticated` | Pisahkan `authClient` (ANON) dari `supabaseAdmin` (`service_role` murni) |
+| 15 | SDK deprecated / runtime EOL (`@google/generative-ai`, `std@0.168`, `node:18`) | CVE tak ditambal & breaking API | Cek via `scrdev detect` / `scrdev scan` dan migrasi bertahap ke rilis aktif LTS |

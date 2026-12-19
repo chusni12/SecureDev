@@ -8,7 +8,7 @@ import {
   readFileSafe,
   walkFiles,
 } from './utils.js';
-import { formatStackSummary } from './formatters.js';
+import { formatStackFreshnessSummary, formatStackSummary } from './formatters.js';
 
 export type AuditDomainId =
   | 'auth-session'
@@ -382,11 +382,11 @@ function buildSeniorAuditorProtocolSection(): string[] {
     '## Protokol Pengambilan Keputusan Auditor Senior (Wajib Ikuti — Anti "Asal Bilang Aman")',
     'Jangan pernah menyatakan sebuah fitur "aman" hanya dari tampilan UI atau membaca 1 file saja. Terapkan **6 Langkah Keputusan** ini secara sistematis pada setiap file di batch:',
     '1. **Cross-Layer Trace (Jangan Berhenti di Frontend):** Setiap panggilan mutasi/baca sensitif (`.from(...)`, `.rpc(...)`, `functions.invoke(...)`, `fetch("/api/...")`, `db.collection(...)`, `prisma.*`, `drizzle.*`) **WAJIB ditelusuri ke backend/migrasi/RLS/rules aktualnya** sebelum disimpulkan aman.',
-    '2. **Mental Fuzzing Input Client (Trust Boundary):** Untuk setiap parameter dari client (`price`, `amount`, `fee`, `discount`, `saved_fiat`, `duration`, `status`, `role`, `user_id`, `guestId`, `raw_user_meta_data`, `is_verified`), tanyakan: *"Apa yang terjadi jika penyerang memanggil API/RPC/PostgREST langsung via `curl` dengan nilai `0`, `-9999999`, `99999999`, UUID user lain, atau merotasi `guestId`?"* Jika server tidak menghitung ulang atau memvalidasi nilai itu dari DB, tandai **CRITICAL**.',
-    '3. **Policy OR-Trap & Imutabilitas Kolom (Cek Kronologi Penuh):** Pada SQL/RLS & Firestore/Storage Rules, telusuri **seluruh migrasi secara kronologis**—di PostgreSQL, 1 policy lama permisif yang lupa di-`DROP` akan di-`OR` dengan policy baru dan langsung melumpuhkan pengamanan! Untuk setiap policy `FOR INSERT`/`FOR UPDATE` pada tabel finansial/order/escrow/submission/subscription/status, cek apakah user bisa memanipulasi kolom sensitif (`status`, `price`, `balance`, `is_approved`, `is_pinned`, `admin_fee`) secara langsung tanpa `WITH CHECK` ketat atau `BEFORE INSERT/UPDATE` trigger.',
-    '4. **Concurrency & Atomicity (Anti Double-Spend):** Untuk setiap pengurangan saldo/poin, klaim voucher/kuota, gacha/spin, withdrawal, OTP attempt counter, atau pengiriman email alert, verifikasi apakah sudah memakai **row lock (`SELECT ... FOR UPDATE`)** atau **atomic conditional update (`UPDATE ... WHERE balance >= X AND status = \'pending\' RETURNING id`)** *sebelum* side-effect eksternal dijalankan.',
-    '5. **Keselarasan Path Upload vs Download & Fallback Publik:** Cocokkan persis prefix/pola key saat upload (`exclusive-content/`, `private/`, `support/`, dll.) terhadap regex otorisasi saat download/signed-URL, pastikan tidak ada fallback otomatis ke URL CDN/publik saat server menolak (`403`), dan pastikan upload memblokir ekstensi/MIME berbahaya (`.html`, `.svg`, `.js`, executable) serta path traversal (`../`).',
-    '6. **Disiplin Perbaikan Zero-Regression:** Pisahkan tegas **CRITICAL** (kebocoran uang/data/akun/paywall) vs **WARNING** vs **INFO**; pertahankan kontrak API & signature RPC eksisting via server-side guard/trigger agar UI tidak patah; tulis migrasi idempoten (`DROP ... IF EXISTS`, `CREATE OR REPLACE`, `SET search_path = public, pg_temp`, `REVOKE ALL FROM PUBLIC, anon`); dan verifikasi ulang dengan `scrdev scan "<path>" --strict` + test/build.',
+    '2. **Mental Fuzzing Input Client (Trust Boundary):** Untuk setiap parameter dari client (`price`, `amount`, `fee`, `discount`, `saved_fiat`, `duration`, `status`, `role`, `user_id`, `guestId`, `raw_user_meta_data`, `is_verified`), tanyakan: *"Apa yang terjadi jika penyerang memanggil API/RPC/PostgREST langsung via `curl` dengan nilai `0`, `-9999999`, `99999999`, UUID user lain, atau merotasi `guestId`?"* Jika server tidak menghitung ulang atau memvalidasi nilai itu dari DB (atau jika pengecekan secret bersifat **fail-open** saat env kosong), tandai **CRITICAL**.',
+    '3. **Policy OR-Trap, Function Overload & Imutabilitas Kolom:** Pada SQL/RLS & Firestore/Storage Rules, telusuri **seluruh migrasi secara kronologis**—di PostgreSQL, 1 policy lama permisif yang lupa di-`DROP` akan di-`OR` dengan policy baru, dan 1 *function overload* lama (beda jumlah argumen) tetap hidup untuk bypass pengamanan terbaru! Untuk setiap `FOR INSERT`/`FOR UPDATE` pada tabel finansial/order/escrow/redemption/transaction, cek apakah user bisa mengubah kolom sensitif langsung tanpa trigger proteksi.',
+    '4. **Concurrency, Canonical ID Replay & Webhook State Machine:** (a) Operasi saldo/poin/voucher/gacha/withdrawal wajib memakai `SELECT ... FOR UPDATE` atau atomic `UPDATE ... WHERE balance >= X RETURNING id` sebelum side-effect eksternal; (b) Pada endpoint verifikasi PayPal/Stripe/Midtrans/Web3, validasi format ID ketat + `encodeURIComponent()` + kunci idempotensi pada **ID kanonik dari respons provider** (bukan string mentah client yang rentan replay `ID?r=1` / `0xhash&x=1`); (c) Pada webhook, wajib cek `fraud_status === \'accept\'` saat `capture`, larang out-of-order webhook men-downgrade status terminal (`completed`/`purchased` -> `pending`/`cancelled`), dan pastikan disbursement benar-benar memotong `admin_fee` serta tidak memakai `.maybeSingle()` tanpa filter role pada tabel multi-role.',
+    '5. **Keselarasan Path Upload vs Download & Fallback Publik:** Cocokkan persis prefix/pola key saat upload (`exclusive-content/`, `private/`, `support/`, dll.) terhadap regex otorisasi saat download/signed-URL, pastikan tidak ada fallback otomatis ke URL CDN/publik saat server menolak (`403`), blokir ekstensi/MIME berbahaya (`.html`, `.svg`, `.js`, executable) serta path traversal (`../`), dan tolak redirect `/\\evil.com` (backslash bypass).',
+    '6. **Disiplin Perbaikan Zero-Regression & Stack Freshness:** Pisahkan tegas **CRITICAL** vs **WARNING** vs **INFO**; laporkan SDK deprecated / runtime EOL / versi stack tertinggal agar direncanakan upgrade-nya; pertahankan kontrak API & signature RPC eksisting via server-side guard/trigger; tulis migrasi idempoten (`DROP ... IF EXISTS`, `CREATE OR REPLACE`, `SET search_path = public, pg_temp`, `REVOKE ALL FROM PUBLIC, anon`); dan verifikasi ulang dengan `scrdev scan "<path>" --strict` + test/build.',
   ];
 }
 
@@ -485,6 +485,9 @@ export function buildDeepAuditPromptPlan(
     );
     lines.push(`- **Proyek:** \`${report.projectPath}\``);
     lines.push(`- **Stack Terdeteksi:** ${stackSummary}`);
+    if (report.detectedStack.freshness) {
+      lines.push(`- **Kesegaran Stack:** ${formatStackFreshnessSummary(report.detectedStack)}`);
+    }
     lines.push(
       `- **Skor Statis ScrDev:** ${report.overallScore}/100 (${report.summary.criticals} critical, ${report.summary.warnings} warning)`
     );

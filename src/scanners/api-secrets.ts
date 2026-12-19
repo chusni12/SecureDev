@@ -576,6 +576,96 @@ export async function auditApiSecrets(
         });
         markWarning(15);
       }
+
+      // 4I. Fail-open authentication / API-key secret guard
+      const failOpenMatch =
+        /\bif\s*\(\s*!\s*(?:expected|apiKey|secret|webhookSecret|internalKey|authToken|[a-zA-Z0-9_]*(?:ApiKey|Secret|WebhookKey|InternalKey|AuthKey))\s*\)\s*(?:\{\s*)?return\s*(?:\{\s*ok\s*:\s*true\b|true\b|next\s*\(\s*\))/g.exec(
+          content
+        );
+      if (failOpenMatch) {
+        const line = getLineNumber(content, failOpenMatch.index);
+        pushUniqueFinding({
+          id: `auth-fail-open-secret-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-287',
+          level: 'critical',
+          title: 'Autentikasi Fail-Open: Endpoint Terbuka Publik Saat Env Secret Kosong',
+          detail: `${relFile}:${line} mengembalikan status lolos (allow/ok) ketika variabel secret/API key tidak terkonfigurasi, sehingga endpoint privat dapat diakses tanpa autentikasi.`,
+          file: relFile,
+          line,
+          remediation: 'Ubah menjadi fail-closed: kembalikan HTTP 500/401 ketika secret/API key server belum dikonfigurasi.',
+        });
+        markCritical(60);
+      }
+
+      // 4J. User Authorization JWT overriding Supabase service_role admin client
+      const svcJwtOverrideMatch =
+        /\bcreateClient\s*\(\s*[^,\n]+,\s*[a-zA-Z0-9_.]*service(?:_?role)?_?key\b[\s\S]{0,160}?headers\s*:\s*\{\s*['"]?Authorization['"]?\s*:\s*(?!['"`]Bearer\s+\$\{[^}]*service)/gi.exec(
+          content
+        );
+      if (svcJwtOverrideMatch) {
+        const line = getLineNumber(content, svcJwtOverrideMatch.index);
+        pushUniqueFinding({
+          id: `supabase-service-client-jwt-override-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'supabase',
+          cwe: 'CWE-863',
+          level: 'warning',
+          title: '[Supabase] Header Authorization User Menimpa Client service_role',
+          detail: `${relFile}:${line} menyuntikkan header Authorization user ke \`createClient(..., serviceKey, { global: { headers } })\` sehingga konteks admin turun menjadi role \`authenticated\` dan memicu kegagalan update/RLS terselubung.`,
+          file: relFile,
+          line,
+          remediation: 'Pisahkan dua client: gunakan client ANON untuk `auth.getUser(token)` dan client `service_role` murni tanpa override header `Authorization` untuk operasi DB terotorisasi.',
+        });
+        markWarning(15);
+      }
+
+      // 4K. Unencoded payment/order/tx parameter interpolated directly into fetch() URL
+      const rawUrlParamMatch =
+        /\bfetch\s*\(\s*`[^`]*\$\{\s*(?:order_id|orderId|tx_hash|txHash|payment_id|paymentId|invoice_id|invoiceId|transaction_id|transactionId)\s*\}/g.exec(
+          content
+        );
+      if (rawUrlParamMatch) {
+        const line = getLineNumber(content, rawUrlParamMatch.index);
+        pushUniqueFinding({
+          id: `web-ssrf-unencoded-url-param-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-918',
+          level: 'warning',
+          title: 'Potensi Replay / URL Parameter Pollution pada fetch() Pembayaran',
+          detail: `${relFile}:${line} menyisipkan ID pesanan/transaksi langsung ke URL \`fetch()\` tanpa \`encodeURIComponent()\` maupun validasi format ketat, berisiko replay (\`ID?r=1\` / \`&param=\`) atau path traversal.`,
+          file: relFile,
+          line,
+          remediation: 'Validasi format ID dengan regex ketat (misal \`/^[A-Za-z0-9_-]{8,36}$/\` atau \`/^0x[0-9a-fA-F]{64}$/\`), gunakan \`encodeURIComponent()\`, dan kunci idempotensi pada ID kanonik dari respons provider.',
+        });
+        markWarning(15);
+      }
+
+      // 4L. Open redirect check missing backslash rejection (/\evil.com bypass)
+      const backslashRedirectRegex =
+        /\.startsWith\(\s*['"]\/['"]\s*\)\s*&&\s*![a-zA-Z0-9_?.]+\.startsWith\(\s*['"]\/\/['"]\s*\)/g;
+      const backslashMatch = backslashRedirectRegex.exec(content);
+      if (backslashMatch) {
+        const surrounding = content.slice(backslashMatch.index, backslashMatch.index + 220);
+        if (!surrounding.includes('\\\\') && !surrounding.includes('/\\\\')) {
+          const line = getLineNumber(content, backslashMatch.index);
+          pushUniqueFinding({
+            id: `web-open-redirect-backslash-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'web-sast',
+            cwe: 'CWE-601',
+            level: 'warning',
+            title: 'Potensi Open Redirect via Bypass Backslash (/\\evil.com)',
+            detail: `${relFile}:${line} hanya memeriksa awalan \`/\` dan menolak \`//\`, tetapi belum menolak \`/\\\` yang oleh browser dinormalisasi menjadi redirect lintas domain.`,
+            file: relFile,
+            line,
+            remediation: 'Gunakan regex ketat `/^\\/(?!\\/|\\\\)/` untuk memastikan redirect selalu path lokal relatif.',
+          });
+          markWarning(15);
+        }
+      }
     }
   }
 

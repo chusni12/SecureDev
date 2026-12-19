@@ -18,6 +18,7 @@ export { detectProjectStack } from './stack-detector.js';
 export { auditDatabaseSecurity, auditDatabaseSecurity as auditDatabaseRLS } from './scanners/database/index.js';
 export { auditApiSecrets } from './scanners/api-secrets.js';
 export { auditDependencies } from './scanners/dependencies.js';
+export { inspectStackFreshnessOffline, checkLiveOutdatedDependencies } from './scanners/stack-freshness.js';
 export { auditBuildIntegrity, inspectGitRemoteSync } from './scanners/build-integrity.js';
 
 const ALL_PILLARS: SecurityPillarId[] = [

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import {
   formatMarkdownReport,
+  formatStackFreshnessSummary,
   formatStackSummary,
   formatTerminalReport,
 } from './formatters.js';
@@ -159,10 +160,18 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(stack, null, 2));
     } else {
       console.log(`ScrDev v${SCRDEV_VERSION} — Stack Detection`);
-      console.log(`Project : ${targetPath}`);
-      console.log(`Stack   : ${formatStackSummary(stack)}`);
-      if (stack.languages.length > 0) console.log(`Langs   : ${stack.languages.join(', ')}`);
-      if (stack.productionTarget) console.log(`Prod    : ${stack.productionTarget}`);
+      console.log(`Project   : ${targetPath}`);
+      console.log(`Stack     : ${formatStackSummary(stack)}`);
+      console.log(`Freshness : ${formatStackFreshnessSummary(stack)}`);
+      if (stack.languages.length > 0) console.log(`Langs     : ${stack.languages.join(', ')}`);
+      if (stack.productionTarget) console.log(`Prod      : ${stack.productionTarget}`);
+      if (stack.freshness && stack.freshness.items.length > 0) {
+        console.log('\nStatus Pembaruan Stack / SDK:');
+        for (const item of stack.freshness.items) {
+          const badge = item.severity === 'warning' ? '[OUTDATED/EOL]' : '[INFO]';
+          console.log(`  - ${badge} ${item.name} (${item.currentVersion}) -> Rekomendasi: ${item.recommended}`);
+        }
+      }
     }
     return;
   }

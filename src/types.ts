@@ -65,6 +65,24 @@ export type DetectedFramework =
 
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun' | 'none';
 
+export interface StackFreshnessItem {
+  id: string;
+  kind: 'deprecated' | 'eol' | 'legacy-runtime' | 'outdated' | 'prerelease';
+  severity: 'warning' | 'info';
+  name: string;
+  currentVersion: string;
+  recommended: string;
+  detail: string;
+  file?: string;
+}
+
+export interface StackFreshnessReport {
+  status: 'up-to-date' | 'review' | 'outdated';
+  warningCount: number;
+  infoCount: number;
+  items: StackFreshnessItem[];
+}
+
 export interface StackProfile {
   databases: DetectedDatabase[];
   orms: DetectedOrm[];
@@ -74,6 +92,7 @@ export interface StackProfile {
   languages: string[];
   hasDocker: boolean;
   productionTarget: string | null;
+  freshness?: StackFreshnessReport;
 }
 
 export interface SecurityFinding {

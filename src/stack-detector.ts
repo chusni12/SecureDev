@@ -14,6 +14,7 @@ import {
   readFileSafe,
   resolveEffectiveProjectRoot,
 } from './utils.js';
+import { inspectStackFreshnessOffline } from './scanners/stack-freshness.js';
 
 interface PkgJsonLike {
   dependencies?: Record<string, string>;
@@ -322,5 +323,6 @@ export function detectProjectStack(rawTargetDir: string): StackProfile {
     languages: Array.from(languages).sort(),
     hasDocker,
     productionTarget: detectProductionDomainConfigured(targetDir),
+    freshness: inspectStackFreshnessOffline(targetDir),
   };
 }

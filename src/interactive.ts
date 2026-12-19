@@ -6,6 +6,7 @@ import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import {
   formatAutoFixPrompt,
   formatMarkdownReport,
+  formatStackFreshnessSummary,
   formatStackSummary,
   formatTerminalReport,
 } from './formatters.js';
@@ -207,12 +208,25 @@ export async function startInteractiveMenu(): Promise<void> {
       if (choice === '4') {
         console.log('');
         const stack = detectProjectStack(targetPath);
+        const freshnessLines =
+          stack.freshness && stack.freshness.items.length > 0
+            ? [
+                '',
+                'Status Pembaruan Stack / SDK:',
+                ...stack.freshness.items.map(
+                  (item) =>
+                    `  - [${item.severity === 'warning' ? 'OUTDATED/EOL' : 'INFO'}] ${item.name} (${item.currentVersion}) -> Rekomendasi: ${item.recommended}`
+                ),
+              ]
+            : [];
         const lines = [
           `=== ScrDev v${SCRDEV_VERSION} — Stack Detection ===`,
-          `Project : ${targetPath}`,
-          `Stack   : ${formatStackSummary(stack)}`,
-          ...(stack.languages.length > 0 ? [`Langs   : ${stack.languages.join(', ')}`] : []),
-          ...(stack.productionTarget ? [`Prod    : ${stack.productionTarget}`] : []),
+          `Project   : ${targetPath}`,
+          `Stack     : ${formatStackSummary(stack)}`,
+          `Freshness : ${formatStackFreshnessSummary(stack)}`,
+          ...(stack.languages.length > 0 ? [`Langs     : ${stack.languages.join(', ')}`] : []),
+          ...(stack.productionTarget ? [`Prod      : ${stack.productionTarget}`] : []),
+          ...freshnessLines,
         ];
         console.log(lines.join('\n'));
         copyableMain = lines.join('\n');
