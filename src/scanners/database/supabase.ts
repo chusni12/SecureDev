@@ -136,6 +136,20 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     line: number;
   }
 
+  interface AuthMetaBypassState {
+    name: string;
+    field: string;
+    file: string;
+    line: number;
+  }
+
+  interface BalanceRaceRpcState {
+    name: string;
+    column: string;
+    file: string;
+    line: number;
+  }
+
   const tables = new Map<string, TableRlsState>();
   const activePolicies = new Map<string, PolicyState>();
   const secDefinerFunctions = new Map<string, SecurityDefinerFnState>();
@@ -145,6 +159,8 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
   const triggerSafetyMap = new Map<string, TriggerSafetyFinding>();
   const triggerSecDefinerAuthUidMap = new Map<string, TriggerSecDefinerTrapState>();
   const privilegedRpcMap = new Map<string, PrivilegedRpcState>();
+  const authMetaBypassMap = new Map<string, AuthMetaBypassState>();
+  const balanceRaceRpcMap = new Map<string, BalanceRaceRpcState>();
   const revokedFromPublicSet = new Set<string>();
 
   for (const filePath of sqlFiles) {
@@ -419,6 +435,47 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
             privilegedRpcMap.delete(normFn.full);
           }
         }
+
+        // 8C. Trusting user-writable raw_user_meta_data for verification/admin/role flags in SECURITY DEFINER
+        const authMetaBypassMatch = sql.match(
+          /\braw_user_meta_data\s*->>?\s*['"](email_verified(?:_via_otp)?|phone_verified(?:_via_otp)?|is_verified|verified|is_admin|is_super_admin|role|admin)['"]/i
+        );
+        if (isSecDefiner && authMetaBypassMatch) {
+          authMetaBypassMap.set(normFn.full, {
+            name: normFn.full,
+            field: authMetaBypassMatch[1],
+            file: relFile,
+            line: stmt.startLine,
+          });
+        } else {
+          authMetaBypassMap.delete(normFn.full);
+        }
+
+        // 8D. Balance/Wallet deduction in SECURITY DEFINER RPC without FOR UPDATE lock or atomic WHERE balance >= guard
+        const isTriggerFn = /\bRETURNS\s+trigger\b/i.test(outerAttr);
+        const balanceDeductMatch = sql.match(
+          /\bSET\b[\s\S]{0,220}?\b(kuas_balance|available_balance|wallet_balance|balance|points|credits)\s*=\s*(?:COALESCE\s*\(\s*)?\1\s*-/i
+        );
+        if (isSecDefiner && !isTriggerFn && balanceDeductMatch) {
+          const col = balanceDeductMatch[1];
+          const hasForUpdateLock = /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b/i.test(sql);
+          const hasAtomicBalanceGuard = new RegExp(
+            `(?:WHERE|AND)[\\s\\S]{0,160}?(?:COALESCE\\s*\\(\\s*)?\\b${col}\\b[\\s\\S]{0,30}?>=`,
+            'i'
+          ).test(sql);
+          if (!hasForUpdateLock && !hasAtomicBalanceGuard) {
+            balanceRaceRpcMap.set(normFn.full, {
+              name: normFn.full,
+              column: col,
+              file: relFile,
+              line: stmt.startLine,
+            });
+          } else {
+            balanceRaceRpcMap.delete(normFn.full);
+          }
+        } else {
+          balanceRaceRpcMap.delete(normFn.full);
+        }
         continue;
       }
 
@@ -432,6 +489,8 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         triggerSafetyMap.delete(normFn.full);
         triggerSecDefinerAuthUidMap.delete(normFn.full);
         privilegedRpcMap.delete(normFn.full);
+        authMetaBypassMap.delete(normFn.full);
+        balanceRaceRpcMap.delete(normFn.full);
         continue;
       }
 
@@ -699,6 +758,40 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     }
   }
 
+  for (const amb of authMetaBypassMap.values()) {
+    findings.push({
+      id: `db-auth-raw-user-meta-bypass-${amb.name.replace(/[^a-z0-9]+/gi, '-')}`,
+      category: 'database-security',
+      provider: 'supabase',
+      cwe: 'CWE-290',
+      level: 'critical',
+      title: `[Supabase] Fungsi SECURITY DEFINER '${amb.name}' Mempercayai raw_user_meta_data ('${amb.field}')`,
+      detail: `Fungsi pada ${amb.file}:${amb.line} membaca claim sensitif '${amb.field}' dari \`raw_user_meta_data\` yang bisa diisi bebas oleh client saat signup/updateUser, membuka bypass verifikasi OTP/email atau eskalasi role.`,
+      file: amb.file,
+      line: amb.line,
+      remediation: `Jangan pernah gunakan \`raw_user_meta_data\` untuk status verifikasi/role. Gunakan \`raw_app_meta_data\` (hanya bisa ditulis service_role) atau kolom server-verified seperti \`email_confirmed_at\`.`,
+    });
+    hasCritical = true;
+    penalty += 35;
+  }
+
+  for (const race of balanceRaceRpcMap.values()) {
+    findings.push({
+      id: `db-rpc-balance-race-${race.name.replace(/[^a-z0-9]+/gi, '-')}`,
+      category: 'database-security',
+      provider: 'supabase',
+      cwe: 'CWE-362',
+      level: 'warning',
+      title: `[Supabase] Potensi Race Condition / Double-Spend pada RPC '${race.name}' (${race.column})`,
+      detail: `Fungsi SECURITY DEFINER pada ${race.file}:${race.line} mengurangi kolom '${race.column}' tanpa penguncian baris (\`FOR UPDATE\`) maupun syarat atomik \`WHERE ${race.column} >= ...\`, sehingga request paralel dapat menyebabkan saldo negatif/double-spend.`,
+      file: race.file,
+      line: race.line,
+      remediation: `Tambahkan \`SELECT ... FOR UPDATE\` sebelum pengecekan saldo atau ubah \`UPDATE\` menjadi atomik \`WHERE id = ... AND ${race.column} >= p_amount RETURNING ${race.column}\` + pasang constraint \`CHECK (${race.column} >= 0)\`.`,
+    });
+    hasWarning = true;
+    penalty += 15;
+  }
+
   const allColumnRegressions = [...columnRegressionFindings, ...viewColumnRegressions.values()];
   for (const cr of allColumnRegressions) {
     findings.push({
@@ -778,6 +871,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     rlsMissingCount === 0 &&
     dangerousPolicyCount === 0 &&
     unrevokedRpcCount === 0 &&
+    authMetaBypassMap.size === 0 &&
     allColumnRegressions.length === 0
   ) {
     findings.push({

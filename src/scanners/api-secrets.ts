@@ -532,6 +532,50 @@ export async function auditApiSecrets(
           break;
         }
       }
+
+      // 4G. JSON-LD unescaped JSON.stringify inside application/ld+json script tag (XSS breakout)
+      const jsonLdMatch =
+        /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>\s*\{\s*JSON\.stringify\s*\([^)]+\)\s*\}\s*<\/script>/gi.exec(
+          content
+        );
+      if (jsonLdMatch) {
+        const line = getLineNumber(content, jsonLdMatch.index);
+        pushUniqueFinding({
+          id: `web-xss-jsonld-breakout-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-79',
+          level: 'warning',
+          title: 'Potensi Stored XSS: JSON.stringify() Mentah di Dalam <script type="application/ld+json">',
+          detail: `${relFile}:${line} merender \`JSON.stringify(...)\` langsung di dalam tag \`<script type="application/ld+json">\` tanpa meng-escape karakter \`<\`. Input user yang memuat \`</script><script>...\` dapat mengeksekusi XSS di SSR.`,
+          file: relFile,
+          line,
+          remediation: 'Escape `<`, `>`, `&` pada output JSON-LD: `JSON.stringify(data).replace(/</g, "\\\\u003c").replace(/>/g, "\\\\u003e").replace(/&/g, "\\\\u0026")`.',
+        });
+        markWarning(15);
+      }
+
+      // 4H. Weak PRNG Math.random() used directly for password / secret / token generation
+      const weakRandSecret =
+        /\b(?:password|secret|apiKey|resetToken|authToken|sessionToken)\s*[:=]\s*[^\n;]{0,60}Math\.random\s*\(/gi.exec(
+          content
+        );
+      if (weakRandSecret) {
+        const line = getLineNumber(content, weakRandSecret.index);
+        pushUniqueFinding({
+          id: `crypto-weak-math-random-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-330',
+          level: 'warning',
+          title: 'Penggunaan Math.random() (Non-CSPRNG) untuk Password / Token Rahasia',
+          detail: `${relFile}:${line} memakai \`Math.random()\` untuk membuat password/secret/token. \`Math.random()\` dapat ditebak dan tidak aman secara kriptografis.`,
+          file: relFile,
+          line,
+          remediation: 'Gunakan CSPRNG seperti `crypto.getRandomValues(new Uint8Array(24))` atau `crypto.randomBytes(24)`.',
+        });
+        markWarning(15);
+      }
     }
   }
 

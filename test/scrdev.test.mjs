@@ -330,7 +330,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.2.0');
+  assert.equal(ver.stdout.trim(), '2.3.0');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -426,8 +426,11 @@ test('Deep-Audit Planner splits hotspots by batchSize (/5../50), tokenBudget (10
     assert.equal(plan.totalHotspots, 12);
     assert.equal(plan.parts.length, 3);
     assert.ok(plan.parts.every((p) => p.files.length <= 5));
+    assert.ok(plan.parts[0].promptText.includes('Protokol Pengambilan Keputusan Auditor Senior'));
+    assert.ok(plan.parts[0].promptText.includes('Cross-Layer Trace'));
     assert.ok(plan.parts[0].promptText.includes('Batasan Scanner Statis & Mode Akses Penuh CLI'));
     assert.ok(plan.parts[0].promptText.includes('part-2.md'));
+    assert.ok(plan.parts[1].promptText.includes('Protokol Auditor Senior (Wajib)'));
     assert.ok(plan.parts[2].promptText.includes('Pengujian 2 Sisi Real-Time'));
     assert.ok(plan.parts[2].promptText.includes('Checkout & Price/Qty Tampering'));
     assert.ok(plan.parts[2].promptText.includes('Race Condition / Double-Spend'));
@@ -471,6 +474,97 @@ test('Interactive menu sanitizes pasted paths and executes guided flows', () => 
   assert.ok(res.stdout.includes('Di mana letak folder project Anda?'));
   assert.ok(res.stdout.includes('Stack Detection'));
   assert.ok(res.stdout.includes('TypeScript'));
+});
+
+test('v2.3.0 rules detect raw_user_meta_data auth bypass, balance race RPC, JSON-LD XSS, and Math.random secret (and clear when fixed)', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { '@supabase/supabase-js': '^2.0.0', react: '^19.0.0' } }),
+    'supabase/migrations/001_vuln.sql': `
+      CREATE TABLE public.profiles (id uuid primary key, kuas_balance int default 0);
+      ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+      CREATE OR REPLACE FUNCTION public.handle_new_user() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+      BEGIN
+        IF (NEW.raw_user_meta_data->>'email_verified_via_otp')::boolean = true THEN
+          INSERT INTO public.profiles(id) VALUES (NEW.id);
+        END IF;
+        RETURN NEW;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION public.spend_kuas(p_user uuid, p_amt int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+      DECLARE v_bal int;
+      BEGIN
+        SELECT kuas_balance INTO v_bal FROM public.profiles WHERE id = p_user;
+        IF v_bal < p_amt THEN RAISE EXCEPTION 'insufficient'; END IF;
+        UPDATE public.profiles SET kuas_balance = kuas_balance - p_amt WHERE id = p_user;
+      END;
+      $$;
+    `,
+    'src/seo.tsx': `
+      export function Seo({ schema }: { schema: any }) {
+        return <script type="application/ld+json">{JSON.stringify(schema)}</script>;
+      }
+      export function makeTemp() {
+        const password = Math.random().toString(36).slice(-8);
+        return password;
+      }
+    `,
+  });
+
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.some((id) => id.startsWith('db-auth-raw-user-meta-bypass-')), `missing auth-meta finding in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('db-rpc-balance-race-')), `missing balance-race finding in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('web-xss-jsonld-breakout-')), `missing json-ld finding in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('crypto-weak-math-random-')), `missing weak-rand finding in ${ids.join(', ')}`);
+
+    // Now apply a hardening migration + safe TSX and confirm all 4 findings clear cleanly
+    fs.writeFileSync(
+      path.join(dir, 'supabase/migrations/002_fix.sql'),
+      `
+        CREATE OR REPLACE FUNCTION public.handle_new_user() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+        BEGIN
+          IF NEW.email_confirmed_at IS NOT NULL THEN
+            INSERT INTO public.profiles(id) VALUES (NEW.id);
+          END IF;
+          RETURN NEW;
+        END;
+        $$;
+
+        CREATE OR REPLACE FUNCTION public.spend_kuas(p_user uuid, p_amt int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+        DECLARE v_bal int;
+        BEGIN
+          SELECT kuas_balance INTO v_bal FROM public.profiles WHERE id = p_user FOR UPDATE;
+          IF v_bal < p_amt THEN RAISE EXCEPTION 'insufficient'; END IF;
+          UPDATE public.profiles SET kuas_balance = kuas_balance - p_amt WHERE id = p_user AND kuas_balance >= p_amt;
+        END;
+        $$;
+      `,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(dir, 'src/seo.tsx'),
+      `
+        export function Seo({ schema }: { schema: any }) {
+          const safe = JSON.stringify(schema).replace(/</g, '\\\\u003c');
+          return <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: safe }} />;
+        }
+      `,
+      'utf-8'
+    );
+
+    const fixedReport = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    const fixedIds = fixedReport.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(!fixedIds.some((id) => id.startsWith('db-auth-raw-user-meta-bypass-')));
+    assert.ok(!fixedIds.some((id) => id.startsWith('db-rpc-balance-race-')));
+    assert.ok(!fixedIds.some((id) => id.startsWith('web-xss-jsonld-breakout-')));
+    assert.ok(!fixedIds.some((id) => id.startsWith('crypto-weak-math-random-')));
+  } finally {
+    cleanup(dir);
+  }
 });
 
 test('Self-scan on SecureDev codebase itself passes cleanly without false positives', async () => {

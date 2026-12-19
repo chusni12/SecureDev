@@ -1,6 +1,6 @@
 {
   "name": "scrdev",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "ScrDev — Universal Multi-Database, Cloud & Pre-Flight Static Security Scanner (CLI, Web Dashboard, MCP Server & Node SDK)",
   "type": "module",
   "main": "./dist/index.js",
@@ -34,7 +34,8 @@
   "files": [
     "bin",
     "dist",
-    "README.md"
+    "README.md",
+    "AUDIT_PLAYBOOK.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

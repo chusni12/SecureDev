@@ -8,14 +8,14 @@ ScrDev dilengkapi **Auto-Stack Detection** sehingga secara otomatis mendeteksi d
 
 | Lapisan / Ekosistem | Pemeriksaan Otomatis |
 | :--- | :--- |
-| **Supabase & PostgreSQL** | RLS aktif/nonaktif, policy `USING (true)` / `WITH CHECK (true)` berbahaya, `SECURITY DEFINER` tanpa `SET search_path`, unrevoked privileged RPC, trigger trap, regresi kolom terhapus (`42703`), Edge Function webhook `verify_jwt`, validasi JWT Anon/Service Role |
+| **Supabase & PostgreSQL** | RLS aktif/nonaktif, policy `USING (true)` / `WITH CHECK (true)` berbahaya, `SECURITY DEFINER` tanpa `SET search_path`, unrevoked privileged RPC, **`raw_user_meta_data` auth/role bypass**, **race condition pengurangan saldo tanpa `FOR UPDATE`**, trigger trap, regresi kolom terhapus (`42703`), Edge Function webhook `verify_jwt`, validasi JWT Anon/Service Role |
 | **MongoDB & Mongoose** | NoSQL Injection (`$where`, `$function`, `$accumulator`), input `req.body`/`req.query`/`req.params` langsung ke query, `$regex` ReDoS, TLS dimatikan (`tls=false`), `strictQuery: false` / `strict: false`, kebocoran URI `mongodb+srv://` |
 | **Cloudflare (Workers, D1, KV, R2)** | Secret plaintext di `[vars]` pada `wrangler.toml`/`wrangler.jsonc`, `.dev.vars` terlacak Git, **D1 SQL Injection** (`.prepare(\`...\${x}\`)` tanpa `.bind()`), R2 key path traversal |
 | **Firebase (Firestore, RTDB, Storage)** | `firestore.rules` & `storage.rules` (`allow ...: if true`, rule test-mode kedaluwarsa/terbuka, potensi IDOR tanpa cek `request.auth.uid`), `database.rules.json` (`.read`/`.write: true`), kebocoran file Admin Service Account JSON |
 | **SQL & ORM (Prisma, Drizzle, TypeORM, Sequelize, Knex, MySQL, SQLite, Turso, Neon, PlanetScale)** | `$queryRawUnsafe` / `$executeRawUnsafe`, `sql.raw()` interpolasi, template literal SQLi di `.query()`/`.execute()`, `prisma/schema.prisma` hardcoded URL, TypeORM `synchronize: true`, `sslmode=disable` / `rejectUnauthorized: false` |
 | **Redis & Upstash** | Koneksi remote plaintext `redis://` (tanpa TLS `rediss://`), URI tanpa password, perintah destruktif (`flushall`/`flushdb`), Lua script injection di `redis.eval()` |
 | **AWS (S3, DynamoDB, IAM) & Docker / Terraform** | S3 ACL publik (`public-read-write`), IAM wildcard (`Allow * on *`), DynamoDB expression injection, port DB terbuka `0.0.0.0` di `docker-compose.yml`, password default / `POSTGRES_HOST_AUTH_METHOD=trust`, secret di `Dockerfile`, container berjalan sebagai `root` |
-| **Universal Secrets, Auth & Web SAST** | 17+ pola kredensial (DB URI, AWS `AKIA`, GitHub PAT, OpenAI/Anthropic/Groq, Stripe/Midtrans/Xendit, SendGrid, Slack, Private Key), `.env*` terlacak Git, bocoran via prefix publik (`VITE_`, `NEXT_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`, `EXPO_PUBLIC_`, `REACT_APP_`), `NODE_TLS_REJECT_UNAUTHORIZED=0`, hardcoded JWT secret, `jwt.decode()` tanpa `verify()`, CORS `*` + `credentials: true`, `eval()`, XSS tanpa DOMPurify, inspeksi bundle produksi |
+| **Universal Secrets, Auth & Web SAST** | 17+ pola kredensial (DB URI, AWS `AKIA`, GitHub PAT, OpenAI/Anthropic/Groq, Stripe/Midtrans/Xendit, SendGrid, Slack, Private Key), `.env*` terlacak Git, bocoran via prefix publik (`VITE_`, `NEXT_PUBLIC_`, `NUXT_PUBLIC_`, `PUBLIC_`, `EXPO_PUBLIC_`, `REACT_APP_`), `NODE_TLS_REJECT_UNAUTHORIZED=0`, hardcoded JWT secret, `jwt.decode()` tanpa `verify()`, CORS `*` + `credentials: true`, `eval()`, XSS tanpa DOMPurify, **JSON-LD `<script>` XSS breakout**, **`Math.random()` untuk password/token rahasia**, inspeksi bundle produksi |
 | **Dependencies & Build / Git** | Audit CVE multi package manager (`npm`, `pnpm`, `yarn`, `bun`), `.gitignore` hygiene (`.env`, `.dev.vars`), framework-aware build check, dan sinkronisasi Git remote real-time |
 
 ## Mode Penggunaan
@@ -48,7 +48,8 @@ ScrDev akan menampilkan menu pilihan:
 1. **Scan Standar** — Audit lengkap semua DB, Secrets, CVE & Git
 2. **Scan Strict** — Mode ketat sebelum deploy / CI
 3. **AI Auto-Fix & Deep Audit** — Prompt Hybrid Static + AI Deep-Audit:
-   - Memilih ukuran batch ruang kode (`/5`, `/10`, `/15`, `/20`, `/30`, maks `/50` file per batch) & budget konteks token (`100k` / `200k`) untuk meminimalkan halusinasi AI pada repo besar.
+   - Memilih ukuran batch ruang kode (`/5`, `/10`, `/15`, `/20`, `/30`, maks `/50` file per batch) & budget konteks token (`100k` / `200k` / `500k`) untuk meminimalkan halusinasi AI pada repo besar.
+   - Menyuntikkan **Protokol Pengambilan Keputusan Auditor Senior 6 Langkah** (Cross-Layer Trace, Mental Fuzzing Client Input, Policy OR-Trap & Imutabilitas Kolom, Concurrency `FOR UPDATE`, Keselarasan Path Upload vs Download, Zero-Regression — lihat juga [`AUDIT_PLAYBOOK.md`](./AUDIT_PLAYBOOK.md)) agar AI model ringan/lama sekalipun tidak asal bilang *"aman"*.
    - Otomatis mengelompokkan hotspot file per domain (Auth, Payment/Wallet, API/Workers/Edge, DB/Storage, Admin) + pengingat batasan CLI read-only + **Playbook Pengujian 2 Sisi (AI = Pembeli/Tester vs User = Penjual/Observer)**.
    - Jika terpecah multi-part, seluruh file (`INDEX.md`, `part-1.md`, `part-2.md`, ...) **otomatis disimpan ke `<project>/scrdev-prompts/`** dan **Part 1 otomatis di-copy ke clipboard**!
 4. **Deteksi Stack** — Cek cepat DB, ORM, Cloud & Framework proyek

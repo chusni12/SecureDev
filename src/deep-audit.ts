@@ -377,6 +377,25 @@ function buildDualRolePlaybook(features: DetectedAppFeatures): string[] {
   ];
 }
 
+function buildSeniorAuditorProtocolSection(): string[] {
+  return [
+    '## Protokol Pengambilan Keputusan Auditor Senior (Wajib Ikuti — Anti "Asal Bilang Aman")',
+    'Jangan pernah menyatakan sebuah fitur "aman" hanya dari tampilan UI atau membaca 1 file saja. Terapkan **6 Langkah Keputusan** ini secara sistematis pada setiap file di batch:',
+    '1. **Cross-Layer Trace (Jangan Berhenti di Frontend):** Setiap panggilan mutasi/baca sensitif (`.from(...)`, `.rpc(...)`, `functions.invoke(...)`, `fetch("/api/...")`, `db.collection(...)`, `prisma.*`, `drizzle.*`) **WAJIB ditelusuri ke backend/migrasi/RLS/rules aktualnya** sebelum disimpulkan aman.',
+    '2. **Mental Fuzzing Input Client (Trust Boundary):** Untuk setiap parameter dari client (`price`, `amount`, `fee`, `discount`, `saved_fiat`, `duration`, `status`, `role`, `user_id`, `guestId`, `raw_user_meta_data`, `is_verified`), tanyakan: *"Apa yang terjadi jika penyerang memanggil API/RPC/PostgREST langsung via `curl` dengan nilai `0`, `-9999999`, `99999999`, UUID user lain, atau merotasi `guestId`?"* Jika server tidak menghitung ulang atau memvalidasi nilai itu dari DB, tandai **CRITICAL**.',
+    '3. **Policy OR-Trap & Imutabilitas Kolom (Cek Kronologi Penuh):** Pada SQL/RLS & Firestore/Storage Rules, telusuri **seluruh migrasi secara kronologis**—di PostgreSQL, 1 policy lama permisif yang lupa di-`DROP` akan di-`OR` dengan policy baru dan langsung melumpuhkan pengamanan! Untuk setiap policy `FOR INSERT`/`FOR UPDATE` pada tabel finansial/order/escrow/submission/subscription/status, cek apakah user bisa memanipulasi kolom sensitif (`status`, `price`, `balance`, `is_approved`, `is_pinned`, `admin_fee`) secara langsung tanpa `WITH CHECK` ketat atau `BEFORE INSERT/UPDATE` trigger.',
+    '4. **Concurrency & Atomicity (Anti Double-Spend):** Untuk setiap pengurangan saldo/poin, klaim voucher/kuota, gacha/spin, withdrawal, OTP attempt counter, atau pengiriman email alert, verifikasi apakah sudah memakai **row lock (`SELECT ... FOR UPDATE`)** atau **atomic conditional update (`UPDATE ... WHERE balance >= X AND status = \'pending\' RETURNING id`)** *sebelum* side-effect eksternal dijalankan.',
+    '5. **Keselarasan Path Upload vs Download & Fallback Publik:** Cocokkan persis prefix/pola key saat upload (`exclusive-content/`, `private/`, `support/`, dll.) terhadap regex otorisasi saat download/signed-URL, pastikan tidak ada fallback otomatis ke URL CDN/publik saat server menolak (`403`), dan pastikan upload memblokir ekstensi/MIME berbahaya (`.html`, `.svg`, `.js`, executable) serta path traversal (`../`).',
+    '6. **Disiplin Perbaikan Zero-Regression:** Pisahkan tegas **CRITICAL** (kebocoran uang/data/akun/paywall) vs **WARNING** vs **INFO**; pertahankan kontrak API & signature RPC eksisting via server-side guard/trigger agar UI tidak patah; tulis migrasi idempoten (`DROP ... IF EXISTS`, `CREATE OR REPLACE`, `SET search_path = public, pg_temp`, `REVOKE ALL FROM PUBLIC, anon`); dan verifikasi ulang dengan `scrdev scan "<path>" --strict` + test/build.',
+  ];
+}
+
+function buildSeniorAuditorCompactReminder(): string[] {
+  return [
+    '> **Protokol Auditor Senior (Wajib):** (1) Telusuri setiap panggilan DB/RPC/API dari frontend hingga definisi backend/RLS aktual; (2) Uji mental input client dengan `0`, `-9999999`, UUID lain, atau panggilan `curl` langsung; (3) Cek policy lama yang lupa di-DROP (OR-trap) & kolom sensitif pada `INSERT`/`UPDATE`; (4) Pastikan operasi saldo/kuota/voucher memakai `FOR UPDATE`/atomic update; (5) Cocokkan prefix upload vs download & blokir fallback publik; (6) Perbaiki zero-regression tanpa memecah signature eksisting.',
+  ];
+}
+
 function buildLimitationsAndCliSection(report: SecurityAuditReport): string[] {
   const isGit = Boolean(report.gitSync?.isGit);
   return [
@@ -445,6 +464,8 @@ export function buildDeepAuditPromptPlan(
 
   const stackSummary = formatStackSummary(report.detectedStack);
   const stackBlindSpots = buildStackBlindSpotLines(report.detectedStack);
+  const auditorProtocolLines = buildSeniorAuditorProtocolSection();
+  const auditorCompactReminderLines = buildSeniorAuditorCompactReminder();
   const limitationsLines = buildLimitationsAndCliSection(report);
   const dualRoleLines = buildDualRolePlaybook(features);
 
@@ -494,7 +515,12 @@ export function buildDeepAuditPromptPlan(
         });
       }
       lines.push('');
+      lines.push(...auditorProtocolLines);
+      lines.push('');
       lines.push(...limitationsLines);
+      lines.push('');
+    } else {
+      lines.push(...auditorCompactReminderLines);
       lines.push('');
     }
 
