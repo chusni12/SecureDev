@@ -1,6 +1,11 @@
 import path from 'node:path';
 import { detectProjectStack, runSecurityAudit } from './scanner.js';
-import { formatAutoFixPrompt } from './formatters.js';
+import {
+  buildDeepAuditPromptPlan,
+  clampBatchSize,
+  parseTokenBudget,
+  writeDeepAuditPromptFiles,
+} from './deep-audit.js';
 import type { SecurityPillarId } from './types.js';
 import { SCRDEV_VERSION, normalizePillarId } from './utils.js';
 
@@ -93,13 +98,25 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
             {
               name: 'scrdev_autofix_prompt',
               description:
-                'Memindai proyek target dengan ScrDev lalu menghasilkan prompt perbaikan otomatis berisi seluruh temuan critical/warning dan rekomendasinya.',
+                'Memindai proyek target dengan ScrDev lalu menghasilkan prompt Auto-Fix & Deep-Audit AI (termasuk batasan CLI read-only, batching hotspot per ruang kode /5../50, budget token 100k/200k, dan Playbook Pengujian 2 Sisi).',
               inputSchema: {
                 type: 'object',
                 properties: {
                   projectPath: {
                     type: 'string',
                     description: 'Path absolut direktori proyek target.',
+                  },
+                  batchSize: {
+                    type: 'number',
+                    description: 'Opsional: maks jumlah file hotspot per batch (5-50, default 10).',
+                  },
+                  tokenBudget: {
+                    type: 'string',
+                    description: 'Opsional: target budget konteks token AI per part (misal "100k" atau "200k", default "100k").',
+                  },
+                  savePrompts: {
+                    type: 'boolean',
+                    description: 'Opsional: simpan semua part multi-batch ke <project>/scrdev-prompts/*.md.',
                   },
                 },
                 required: ['projectPath'],
@@ -163,12 +180,31 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
 
       if (toolName === 'scrdev_autofix_prompt') {
         const report = await runSecurityAudit(projectPath);
+        const batchSize =
+          typeof toolArgs.batchSize === 'number' ? clampBatchSize(toolArgs.batchSize) : 10;
+        const tokenBudget =
+          typeof toolArgs.tokenBudget === 'string' || typeof toolArgs.tokenBudget === 'number'
+            ? parseTokenBudget(toolArgs.tokenBudget)
+            : 100_000;
+        const plan = buildDeepAuditPromptPlan(report, {
+          batchSize,
+          tokenBudget,
+          promptsDirRel: 'scrdev-prompts',
+        });
+
+        let note = '';
+        if (plan.parts.length > 1 || Boolean(toolArgs.savePrompts)) {
+          const outDir = path.join(report.projectPath, 'scrdev-prompts');
+          writeDeepAuditPromptFiles(plan, outDir);
+          note = `\n\n[ScrDev Info] Seluruh ${plan.parts.length} file part telah ditulis ke ${outDir} (INDEX.md, part-1.md s/d part-${plan.parts.length}.md).`;
+        }
+
         sendJsonRpc(
           {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: formatAutoFixPrompt(report) }],
+              content: [{ type: 'text', text: plan.parts[0].promptText + note }],
             },
           },
           mode

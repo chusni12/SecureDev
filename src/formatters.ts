@@ -1,4 +1,5 @@
 import type { SecurityAuditReport, SecurityFinding, StackProfile } from './types.js';
+import { buildDeepAuditPromptPlan, type DeepAuditOptions } from './deep-audit.js';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -159,23 +160,10 @@ export function formatMarkdownReport(report: SecurityAuditReport): string {
   return lines.join('\n') + '\n';
 }
 
-export function formatAutoFixPrompt(report: SecurityAuditReport): string {
-  const actionable = report.pillars
-    .flatMap((p) => p.findings)
-    .filter((f) => f.level === 'critical' || f.level === 'warning');
-
-  if (actionable.length === 0) {
-    return `[ScrDev AUTO-FIX]: Tidak ditemukan temuan critical atau warning pada "${report.projectPath}" (skor ${report.overallScore}/100, stack: ${formatStackSummary(report.detectedStack)}). Proyek siap dipublikasikan.`;
-  }
-
-  const issuesSummary = actionable
-    .map((f, idx) => {
-      const loc = f.file ? `${f.file}${f.line ? `:${f.line}` : ''}` : f.category;
-      const cwe = f.cwe ? ` [${f.cwe}]` : '';
-      const fix = f.remediation ? `\n   Rekomendasi: ${f.remediation}` : '';
-      return `${idx + 1}. [${f.level.toUpperCase()}]${cwe} ${f.title} (${loc}): ${f.detail}${fix}`;
-    })
-    .join('\n');
-
-  return `[ScrDev AUTO-FIX SEMUA TEMUAN]:\nProyek: ${report.projectPath}\nStack Terdeteksi: ${formatStackSummary(report.detectedStack)}\nDitemukan ${actionable.length} temuan keamanan & integritas (Skor ${report.overallScore}/100):\n${issuesSummary}\n\nTolong periksa setiap temuan di atas dan perbaiki berkas/konfigurasi terkait lalu verifikasi ulang dengan \`scrdev scan "${report.projectPath}" --strict\`.`;
+export function formatAutoFixPrompt(
+  report: SecurityAuditReport,
+  options?: DeepAuditOptions
+): string {
+  const plan = buildDeepAuditPromptPlan(report, options);
+  return plan.parts[0]?.promptText || `[ScrDev AUTO-FIX]: Tidak ada temuan pada "${report.projectPath}".`;
 }

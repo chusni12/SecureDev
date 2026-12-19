@@ -5,12 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
+  buildDeepAuditPromptPlan,
+  clampBatchSize,
   detectProjectStack,
   formatAutoFixPrompt,
   formatMarkdownReport,
   formatTerminalReport,
+  parseTokenBudget,
   runSecurityAudit,
   sanitizeInputPath,
+  writeDeepAuditPromptFiles,
 } from '../dist/index.js';
 
 function createTempProject(files) {
@@ -326,7 +330,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.1.0');
+  assert.equal(ver.stdout.trim(), '2.2.0');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -386,6 +390,64 @@ test('Auto-unwraps nested ZIP wrapper folder, ignores re-added SQL column & stat
     assert.equal(report.projectPath, path.join(dir, 'repo-main'));
     assert.equal(report.overallStatus, 'passed', JSON.stringify(report.pillars, null, 2));
     assert.equal(report.overallScore, 100);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('Deep-Audit Planner splits hotspots by batchSize (/5../50), tokenBudget (100k/200k), writes .md parts & Dual-Role playbook', async () => {
+  assert.equal(clampBatchSize(2), 5);
+  assert.equal(clampBatchSize(15), 15);
+  assert.equal(clampBatchSize(99), 50);
+  assert.equal(parseTokenBudget('100k'), 100_000);
+  assert.equal(parseTokenBudget('200k'), 200_000);
+
+  const files = {
+    'package.json': JSON.stringify({ dependencies: { express: '^4.19.0', mongoose: '^8.0.0' } }),
+    'server/auth/login.ts': 'export const login = () => {};\n',
+    'server/auth/session.ts': 'export const session = () => {};\n',
+    'server/auth/middleware.ts': 'export const guard = () => {};\n',
+    'server/payment/checkout.ts': 'export const checkout = () => {};\n',
+    'server/payment/wallet.ts': 'export const withdraw = () => {};\n',
+    'server/payment/voucher.ts': 'export const redeem = () => {};\n',
+    'server/payment/webhook.ts': 'export const webhook = () => {};\n',
+    'server/api/orders.ts': 'export const orders = () => {};\n',
+    'server/api/users.ts': 'export const users = () => {};\n',
+    'server/api/upload.ts': 'export const upload = () => {};\n',
+    'server/admin/dashboard.ts': 'export const admin = () => {};\n',
+    'server/admin/payouts.ts': 'export const payouts = () => {};\n',
+  };
+  const dir = createTempProject(files);
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+
+    // Split by batchSize = 5 -> 12 hotspots -> 3 parts (5, 5, 2)
+    const plan = buildDeepAuditPromptPlan(report, { batchSize: 5, tokenBudget: 100_000 });
+    assert.equal(plan.totalHotspots, 12);
+    assert.equal(plan.parts.length, 3);
+    assert.ok(plan.parts.every((p) => p.files.length <= 5));
+    assert.ok(plan.parts[0].promptText.includes('Batasan Scanner Statis & Mode Akses Penuh CLI'));
+    assert.ok(plan.parts[0].promptText.includes('part-2.md'));
+    assert.ok(plan.parts[2].promptText.includes('Pengujian 2 Sisi Real-Time'));
+    assert.ok(plan.parts[2].promptText.includes('Checkout & Price/Qty Tampering'));
+    assert.ok(plan.parts[2].promptText.includes('Race Condition / Double-Spend'));
+
+    // Verify writing INDEX.md + part-1..3.md
+    const outDir = path.join(dir, 'scrdev-prompts');
+    const written = writeDeepAuditPromptFiles(plan, outDir);
+    assert.ok(fs.existsSync(written.indexPath));
+    assert.equal(written.partPaths.length, 3);
+    for (const p of written.partPaths) {
+      assert.ok(fs.existsSync(p));
+    }
+
+    // Verify token-budget split even when batchSize = 50: 2 big files (~150KB each = ~40k tokens each > 60.5k safe budget for 100k)
+    fs.writeFileSync(path.join(dir, 'server/api/huge1.ts'), '// ' + 'x'.repeat(150_000));
+    fs.writeFileSync(path.join(dir, 'server/api/huge2.ts'), '// ' + 'y'.repeat(150_000));
+    const plan100k = buildDeepAuditPromptPlan(report, { batchSize: 50, tokenBudget: 100_000 });
+    const plan200k = buildDeepAuditPromptPlan(report, { batchSize: 50, tokenBudget: 200_000 });
+    assert.ok(plan100k.parts.length >= 2, '100k budget should split two ~40k-token files');
+    assert.ok(plan200k.parts.length < plan100k.parts.length, '200k budget should require fewer parts than 100k');
   } finally {
     cleanup(dir);
   }

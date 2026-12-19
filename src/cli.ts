@@ -2,11 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import {
-  formatAutoFixPrompt,
   formatMarkdownReport,
   formatStackSummary,
   formatTerminalReport,
 } from './formatters.js';
+import {
+  buildDeepAuditPromptPlan,
+  clampBatchSize,
+  parseTokenBudget,
+  writeDeepAuditPromptFiles,
+} from './deep-audit.js';
 import { startSecurityServer } from './server.js';
 import { startMcpStdioServer } from './mcp.js';
 import { startInteractiveMenu } from './interactive.js';
@@ -91,7 +96,10 @@ Penggunaan:
 
 Opsi 'scan':
   --json                        Cetak laporan JSON lengkap ke stdout
-  --prompt                      Cetak prompt Auto-Fix AI siap tempel ke stdout
+  --prompt                      Cetak prompt Auto-Fix & Deep-Audit AI (otomatis split multi-part jika besar)
+  --batch-size <5-50>           Maks file hotspot per batch ruang kode untuk --prompt (default: 10)
+  --token-budget <100k|200k>    Budget konteks token AI per part untuk --prompt (default: 100k)
+  --prompts-dir <dir>           Folder tujuan simpan file multi-part .md (default: <project>/scrdev-prompts)
   --copy                        Otomatis salin output ke clipboard
   --md <file>                   Simpan laporan Markdown ke <file>
   --out <file>                  Simpan laporan JSON ke <file>
@@ -189,7 +197,33 @@ async function main(): Promise<void> {
   if (flags.json === true) {
     printedOutput = JSON.stringify(report, null, 2);
   } else if (flags.prompt === true) {
-    printedOutput = formatAutoFixPrompt(report);
+    const batchSize =
+      typeof flags['batch-size'] === 'string'
+        ? clampBatchSize(parseInt(flags['batch-size'].replace(/^\//, ''), 10))
+        : 10;
+    const tokenBudget =
+      typeof flags['token-budget'] === 'string'
+        ? parseTokenBudget(flags['token-budget'])
+        : 100_000;
+    const customPromptsDir =
+      typeof flags['prompts-dir'] === 'string' ? path.resolve(flags['prompts-dir']) : null;
+    const promptsDirAbs = customPromptsDir || path.join(report.projectPath, 'scrdev-prompts');
+    const promptsDirRel = path.relative(report.projectPath, promptsDirAbs) || 'scrdev-prompts';
+
+    const plan = buildDeepAuditPromptPlan(report, {
+      batchSize,
+      tokenBudget,
+      promptsDirRel,
+    });
+
+    if (plan.parts.length > 1 || customPromptsDir) {
+      const written = writeDeepAuditPromptFiles(plan, promptsDirAbs);
+      console.error(
+        `[ScrDev] Deep-Audit terbagi menjadi ${plan.parts.length} part (/${plan.batchSize} file, budget ${Math.round(plan.tokenBudget / 1000)}k token). Tersimpan di: ${written.outDir}`
+      );
+    }
+
+    printedOutput = plan.parts[0].promptText;
   } else {
     printedOutput = formatTerminalReport(report);
   }

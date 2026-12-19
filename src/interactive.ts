@@ -9,6 +9,12 @@ import {
   formatStackSummary,
   formatTerminalReport,
 } from './formatters.js';
+import {
+  buildDeepAuditPromptPlan,
+  clampBatchSize,
+  parseTokenBudget,
+  writeDeepAuditPromptFiles,
+} from './deep-audit.js';
 import { startSecurityServer } from './server.js';
 import {
   SCRDEV_VERSION,
@@ -61,7 +67,7 @@ function printMenuHeader(): void {
   console.log(`${ANSI.bold}Pilih mode audit yang ingin dijalankan:${ANSI.reset}`);
   console.log(`  ${ANSI.cyan}[1]${ANSI.reset} Scan Standar         ${ANSI.dim}(Audit lengkap DB, Secrets, CVE & Git)${ANSI.reset}`);
   console.log(`  ${ANSI.cyan}[2]${ANSI.reset} Scan Strict          ${ANSI.dim}(Mode ketat pre-deploy / blokir warning & critical)${ANSI.reset}`);
-  console.log(`  ${ANSI.cyan}[3]${ANSI.reset} AI Auto-Fix Prompt   ${ANSI.dim}(Buat prompt perbaikan siap tempel ke AI)${ANSI.reset}`);
+  console.log(`  ${ANSI.cyan}[3]${ANSI.reset} AI Auto-Fix & Deep   ${ANSI.dim}(Prompt Auto-Fix + Deep Audit per batch/token & Uji 2 Sisi)${ANSI.reset}`);
   console.log(`  ${ANSI.cyan}[4]${ANSI.reset} Deteksi Stack        ${ANSI.dim}(Cek cepat DB, ORM, Cloud & Framework proyek)${ANSI.reset}`);
   console.log(`  ${ANSI.cyan}[5]${ANSI.reset} Simpan Laporan       ${ANSI.dim}(Export laporan ke file Markdown & JSON)${ANSI.reset}`);
   console.log(`  ${ANSI.cyan}[6]${ANSI.reset} Web Dashboard        ${ANSI.dim}(Buka UI interaktif di browser lokal)${ANSI.reset}`);
@@ -211,17 +217,37 @@ export async function startInteractiveMenu(): Promise<void> {
         console.log(lines.join('\n'));
         copyableMain = lines.join('\n');
       } else {
+        let batchSize = 10;
+        let tokenBudget = 100_000;
+
+        if (choice === '3') {
+          const batchAnswer = await session.question(
+            `\n${ANSI.bold}Ukuran batch per ruang kode ${ANSI.dim}(5 / 10 / 15 / 20 / 30 / 50, Enter = 10)${ANSI.reset}${ANSI.bold}: ${ANSI.reset}`
+          );
+          if (batchAnswer === null) break;
+          if (batchAnswer.trim().length > 0) {
+            batchSize = clampBatchSize(parseInt(batchAnswer.trim().replace(/^\//, ''), 10));
+          }
+
+          const budgetAnswer = await session.question(
+            `${ANSI.bold}Budget konteks token AI ${ANSI.dim}(100k / 200k, Enter = 100k)${ANSI.reset}${ANSI.bold}: ${ANSI.reset}`
+          );
+          if (budgetAnswer === null) break;
+          if (budgetAnswer.trim().length > 0) {
+            tokenBudget = parseTokenBudget(budgetAnswer.trim());
+          }
+        }
+
         console.log('');
         console.log(`${ANSI.cyan}Memindai ${targetPath}...${ANSI.reset}`);
         const report = await runSecurityAudit(targetPath);
-        const autoFixText = formatAutoFixPrompt(report);
 
         if (choice === '1') {
           const termText = formatTerminalReport(report);
           console.log('');
           console.log(termText);
           copyableMain = stripAnsi(termText);
-          copyablePrompt = autoFixText;
+          copyablePrompt = formatAutoFixPrompt(report);
         } else if (choice === '2') {
           const termText = formatTerminalReport(report);
           console.log('');
@@ -235,15 +261,62 @@ export async function startInteractiveMenu(): Promise<void> {
             );
           }
           copyableMain = stripAnsi(termText);
-          copyablePrompt = autoFixText;
+          copyablePrompt = formatAutoFixPrompt(report);
         } else if (choice === '3') {
-          console.log('');
-          console.log(`${ANSI.bold}--- Prompt AI Auto-Fix (Tekan 'c' di bawah untuk langsung copy!) ---${ANSI.reset}`);
-          console.log('');
-          console.log(autoFixText);
-          console.log('');
-          console.log(`${ANSI.bold}--------------------------------------------------------------------${ANSI.reset}`);
-          copyableMain = autoFixText;
+          const plan = buildDeepAuditPromptPlan(report, {
+            batchSize,
+            tokenBudget,
+            promptsDirRel: 'scrdev-prompts',
+          });
+          const part1 = plan.parts[0].promptText;
+          copyableMain = part1;
+
+          if (plan.parts.length > 1) {
+            const promptsOutDir = path.join(targetPath, 'scrdev-prompts');
+            const written = writeDeepAuditPromptFiles(plan, promptsOutDir);
+
+            console.log('');
+            console.log(
+              `${ANSI.bold}=== ScrDev Deep-Audit Multi-Part Plan (${plan.parts.length} Part) ===${ANSI.reset}`
+            );
+            console.log(
+              `Hotspot : ${plan.totalHotspots} file (~${(plan.totalEstimatedCodeTokens / 1000).toFixed(1)}k token kode)`
+            );
+            console.log(
+              `Setting : Maks /${plan.batchSize} file per batch | Budget ${Math.round(plan.tokenBudget / 1000)}k token`
+            );
+            console.log(`Folder  : ${ANSI.cyan}${written.outDir}${ANSI.reset}`);
+            console.log('');
+            for (const p of plan.parts) {
+              console.log(
+                `  ${ANSI.cyan}${p.filename.padEnd(11)}${ANSI.reset} | ${String(p.files.length).padStart(2)} file | ~${(p.estimatedTotalTokens / 1000).toFixed(1)}k tok | ${p.domains.join(', ') || 'Universal'}`
+              );
+            }
+            console.log(`  ${ANSI.dim}INDEX.md    | Peta lengkap semua part${ANSI.reset}`);
+            console.log('');
+
+            const autoClip = copyToClipboard(part1);
+            if (autoClip.ok) {
+              console.log(
+                `${ANSI.green}${ANSI.bold}✓ Semua ${plan.parts.length} file .md tersimpan di scrdev-prompts/ dan Part 1 OTOMATIS disalin ke clipboard!${ANSI.reset}`
+              );
+              console.log(
+                `${ANSI.dim}Langsung Ctrl+V ke AI — AI akan mengerjakan Part 1 lalu otomatis lanjut ke part-2.md s/d part-${plan.parts.length}.md.${ANSI.reset}`
+              );
+            } else {
+              console.log(
+                `${ANSI.green}✓ Semua ${plan.parts.length} file .md tersimpan di ${written.outDir}${ANSI.reset}`
+              );
+              console.log(`${ANSI.yellow}(Clipboard tidak tersedia: ${autoClip.error})${ANSI.reset}`);
+            }
+          } else {
+            console.log('');
+            console.log(`${ANSI.bold}--- Prompt AI Auto-Fix & Deep Audit (Tekan 'c' untuk copy!) ---${ANSI.reset}`);
+            console.log('');
+            console.log(part1);
+            console.log('');
+            console.log(`${ANSI.bold}----------------------------------------------------------------${ANSI.reset}`);
+          }
         } else if (choice === '5') {
           const defaultOutDir = path.join(targetPath, 'scrdev-reports');
           const outDirAnswer = await session.question(
@@ -266,7 +339,7 @@ export async function startInteractiveMenu(): Promise<void> {
           console.log(`  Markdown : ${ANSI.cyan}${mdPath}${ANSI.reset}`);
           console.log(`  JSON     : ${ANSI.cyan}${jsonPath}${ANSI.reset}`);
           copyableMain = mdText;
-          copyablePrompt = autoFixText;
+          copyablePrompt = formatAutoFixPrompt(report);
         }
       }
 

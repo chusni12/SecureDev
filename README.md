@@ -47,7 +47,10 @@ scrdev
 ScrDev akan menampilkan menu pilihan:
 1. **Scan Standar** — Audit lengkap semua DB, Secrets, CVE & Git
 2. **Scan Strict** — Mode ketat sebelum deploy / CI
-3. **AI Auto-Fix Prompt** — Prompt siap tempel ke AI untuk perbaikan otomatis
+3. **AI Auto-Fix & Deep Audit** — Prompt Hybrid Static + AI Deep-Audit:
+   - Memilih ukuran batch ruang kode (`/5`, `/10`, `/15`, `/20`, `/30`, maks `/50` file per batch) & budget konteks token (`100k` / `200k`) untuk meminimalkan halusinasi AI pada repo besar.
+   - Otomatis mengelompokkan hotspot file per domain (Auth, Payment/Wallet, API/Workers/Edge, DB/Storage, Admin) + pengingat batasan CLI read-only + **Playbook Pengujian 2 Sisi (AI = Pembeli/Tester vs User = Penjual/Observer)**.
+   - Jika terpecah multi-part, seluruh file (`INDEX.md`, `part-1.md`, `part-2.md`, ...) **otomatis disimpan ke `<project>/scrdev-prompts/`** dan **Part 1 otomatis di-copy ke clipboard**!
 4. **Deteksi Stack** — Cek cepat DB, ORM, Cloud & Framework proyek
 5. **Simpan Laporan** — Export laporan ke file Markdown & JSON
 6. **Web Dashboard** — Buka UI visual interaktif di browser
@@ -65,8 +68,8 @@ Setelah hasil tampil, cukup tekan:
 # Pindai proyek saat ini atau path tertentu
 scrdev scan "/path/ke/proyek"
 
-# Langsung copy AI Auto-Fix Prompt ke clipboard
-scrdev scan "/path/ke/proyek" --prompt --copy
+# Langsung buat & copy AI Auto-Fix + Deep-Audit Prompt (batch /15 file, budget 200k token)
+scrdev scan "/path/ke/proyek" --prompt --batch-size 15 --token-budget 200k --copy
 
 # Deteksi stack proyek secara cepat
 scrdev detect "/path/ke/proyek"
