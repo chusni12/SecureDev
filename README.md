@@ -52,13 +52,21 @@ ScrDev akan menampilkan menu pilihan:
 5. **Simpan Laporan** — Export laporan ke file Markdown & JSON
 6. **Web Dashboard** — Buka UI visual interaktif di browser
 
-Setelah memilih angka, cukup **copy-paste atau drag-and-drop folder proyek Anda** (tanda kutip PowerShell dibersihkan otomatis).
+Setelah memilih angka, cukup **copy-paste atau drag-and-drop folder proyek Anda** (tanda kutip PowerShell dibersihkan otomatis, dan folder pembungkus ZIP bersarang otomatis dibuka ke root proyek aslinya).
+
+Setelah hasil tampil, cukup tekan:
+- **`c`** — otomatis copy hasil / AI Auto-Fix Prompt ke clipboard (langsung `Ctrl+V`!)
+- **`p`** — otomatis copy AI Auto-Fix Prompt dari hasil scan standar/strict
+- **`Enter`** — kembali ke menu utama, atau **`0`** untuk keluar
 
 ### Mode Perintah Langsung (Untuk Power User / CI)
 
 ```bash
 # Pindai proyek saat ini atau path tertentu
 scrdev scan "/path/ke/proyek"
+
+# Langsung copy AI Auto-Fix Prompt ke clipboard
+scrdev scan "/path/ke/proyek" --prompt --copy
 
 # Deteksi stack proyek secara cepat
 scrdev detect "/path/ke/proyek"

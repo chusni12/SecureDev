@@ -500,23 +500,37 @@ export async function auditApiSecrets(
         markWarning(15);
       }
 
-      // 4F. XSS sinks without DOMPurify / sanitizer in file
-      const xssMatch = /(?:dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:|\bv-html\s*=)/g.exec(content);
-      if (xssMatch && !/(?:DOMPurify|sanitizeHtml|sanitize\(|xss\()/i.test(content)) {
-        const line = getLineNumber(content, xssMatch.index);
-        pushUniqueFinding({
-          id: `web-xss-unsanitized-html-${path.basename(relFile)}-${line}`,
-          category: 'api-secrets',
-          provider: 'web-sast',
-          cwe: 'CWE-79',
-          level: 'warning',
-          title: 'Potensi XSS: Render HTML Mentah Tanpa Sanitasi (DOMPurify)',
-          detail: `${relFile}:${line} merender HTML mentah (${xssMatch[0].slice(0, 30)}...) tanpa terdeteksi fungsi sanitasi di berkas tersebut.`,
-          file: relFile,
-          line,
-          remediation: 'Sanitasi HTML dengan `DOMPurify.sanitize(html)` sebelum merender, atau hindari render HTML mentah.',
-        });
-        markWarning(15);
+      // 4F. XSS sinks without DOMPurify / sanitizer in file (skip static <style> CSS & static string literals)
+      if (!/(?:DOMPurify|sanitizeHtml|sanitize\(|xss\()/i.test(content)) {
+        const xssRegex = /(?:dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:\s*([\s\S]{1,220}?)\s*\}\s*\}|\bv-html\s*=\s*["']([^"']+)["'])/g;
+        let xssMatch: RegExpExecArray | null;
+        while ((xssMatch = xssRegex.exec(content)) !== null) {
+          const beforeTag = content.slice(Math.max(0, xssMatch.index - 40), xssMatch.index);
+          // Skip <style dangerouslySetInnerHTML={{ __html: ... }} /> (CSS keyframes / shadcn ChartStyle)
+          if (/<style\b[^>]*$/i.test(beforeTag)) continue;
+
+          const expr = (xssMatch[1] || xssMatch[2] || '').trim();
+          // Skip completely static single/double/template literals with zero ${...} interpolation
+          const isStaticSingleOrDouble = /^(['"])(?:\\.|(?!\1)[\s\S])*\1$/.test(expr);
+          const isStaticTemplate = /^`(?:\\.|[^`$]|\$(?!\{))*`$/.test(expr);
+          if (isStaticSingleOrDouble || isStaticTemplate) continue;
+
+          const line = getLineNumber(content, xssMatch.index);
+          pushUniqueFinding({
+            id: `web-xss-unsanitized-html-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'web-sast',
+            cwe: 'CWE-79',
+            level: 'warning',
+            title: 'Potensi XSS: Render HTML Dinamis Tanpa Sanitasi (DOMPurify)',
+            detail: `${relFile}:${line} merender HTML dinamis (${xssMatch[0].replace(/\s+/g, ' ').slice(0, 60)}...) tanpa terdeteksi fungsi sanitasi di berkas tersebut.`,
+            file: relFile,
+            line,
+            remediation: 'Sanitasi HTML dengan `DOMPurify.sanitize(html)` sebelum merender, atau render menggunakan elemen JSX biasa.',
+          });
+          markWarning(15);
+          break;
+        }
       }
     }
   }

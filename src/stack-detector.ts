@@ -8,7 +8,12 @@ import type {
   PackageManager,
   StackProfile,
 } from './types.js';
-import { detectProductionDomainConfigured, parseEnvFile, readFileSafe } from './utils.js';
+import {
+  detectProductionDomainConfigured,
+  parseEnvFile,
+  readFileSafe,
+  resolveEffectiveProjectRoot,
+} from './utils.js';
 
 interface PkgJsonLike {
   dependencies?: Record<string, string>;
@@ -59,7 +64,8 @@ function detectPackageManager(targetDir: string): PackageManager {
   return 'none';
 }
 
-export function detectProjectStack(targetDir: string): StackProfile {
+export function detectProjectStack(rawTargetDir: string): StackProfile {
+  const { resolvedPath: targetDir } = resolveEffectiveProjectRoot(rawTargetDir);
   const databases = new Set<DetectedDatabase>();
   const orms = new Set<DetectedOrm>();
   const clouds = new Set<DetectedCloud>();

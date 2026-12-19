@@ -10,7 +10,12 @@ import {
   formatTerminalReport,
 } from './formatters.js';
 import { startSecurityServer } from './server.js';
-import { SCRDEV_VERSION } from './utils.js';
+import {
+  SCRDEV_VERSION,
+  copyToClipboard,
+  resolveEffectiveProjectRoot,
+  stripAnsi,
+} from './utils.js';
 
 const ANSI = {
   reset: '\x1b[0m',
@@ -30,12 +35,10 @@ export function sanitizeInputPath(raw: string, fallbackDir: string = process.cwd
   let cleaned = raw.trim();
   if (!cleaned) return path.resolve(fallbackDir);
 
-  // PowerShell drag-and-drop often prefixes with "& 'C:\path\...'"
   if (/^&\s+/.test(cleaned)) {
     cleaned = cleaned.replace(/^&\s+/, '').trim();
   }
 
-  // Strip matching single or double quotes
   if (
     (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
     (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
@@ -146,7 +149,11 @@ async function promptForProjectPath(session: PromptSession): Promise<string | nu
       continue;
     }
 
-    return resolved;
+    const { resolvedPath, unwrappedFrom } = resolveEffectiveProjectRoot(resolved);
+    if (unwrappedFrom) {
+      console.log(`${ANSI.dim}↳ Folder proyek otomatis diarahkan ke root asli: ${resolvedPath}${ANSI.reset}`);
+    }
+    return resolvedPath;
   }
 }
 
@@ -188,25 +195,37 @@ export async function startInteractiveMenu(): Promise<void> {
         return;
       }
 
+      let copyableMain = '';
+      let copyablePrompt: string | null = null;
+
       if (choice === '4') {
         console.log('');
         const stack = detectProjectStack(targetPath);
-        console.log(`${ANSI.bold}=== ScrDev v${SCRDEV_VERSION} — Stack Detection ===${ANSI.reset}`);
-        console.log(`Project : ${ANSI.cyan}${targetPath}${ANSI.reset}`);
-        console.log(`Stack   : ${formatStackSummary(stack)}`);
-        if (stack.languages.length > 0) console.log(`Langs   : ${stack.languages.join(', ')}`);
-        if (stack.productionTarget) console.log(`Prod    : ${stack.productionTarget}`);
+        const lines = [
+          `=== ScrDev v${SCRDEV_VERSION} — Stack Detection ===`,
+          `Project : ${targetPath}`,
+          `Stack   : ${formatStackSummary(stack)}`,
+          ...(stack.languages.length > 0 ? [`Langs   : ${stack.languages.join(', ')}`] : []),
+          ...(stack.productionTarget ? [`Prod    : ${stack.productionTarget}`] : []),
+        ];
+        console.log(lines.join('\n'));
+        copyableMain = lines.join('\n');
       } else {
         console.log('');
         console.log(`${ANSI.cyan}Memindai ${targetPath}...${ANSI.reset}`);
         const report = await runSecurityAudit(targetPath);
+        const autoFixText = formatAutoFixPrompt(report);
 
         if (choice === '1') {
+          const termText = formatTerminalReport(report);
           console.log('');
-          console.log(formatTerminalReport(report));
+          console.log(termText);
+          copyableMain = stripAnsi(termText);
+          copyablePrompt = autoFixText;
         } else if (choice === '2') {
+          const termText = formatTerminalReport(report);
           console.log('');
-          console.log(formatTerminalReport(report));
+          console.log(termText);
           console.log('');
           if (report.overallStatus === 'passed') {
             console.log(`${ANSI.green}${ANSI.bold}[STRICT PASSED] Lolos semua pemeriksaan ketat. Aman untuk deploy!${ANSI.reset}`);
@@ -215,13 +234,16 @@ export async function startInteractiveMenu(): Promise<void> {
               `${ANSI.red}${ANSI.bold}[STRICT BLOCKED] Deploy ditahan: ditemukan ${report.summary.criticals} critical dan ${report.summary.warnings} warning.${ANSI.reset}`
             );
           }
+          copyableMain = stripAnsi(termText);
+          copyablePrompt = autoFixText;
         } else if (choice === '3') {
           console.log('');
-          console.log(`${ANSI.bold}--- Salin Prompt AI Auto-Fix di bawah ini ---${ANSI.reset}`);
+          console.log(`${ANSI.bold}--- Prompt AI Auto-Fix (Tekan 'c' di bawah untuk langsung copy!) ---${ANSI.reset}`);
           console.log('');
-          console.log(formatAutoFixPrompt(report));
+          console.log(autoFixText);
           console.log('');
-          console.log(`${ANSI.bold}---------------------------------------------${ANSI.reset}`);
+          console.log(`${ANSI.bold}--------------------------------------------------------------------${ANSI.reset}`);
+          copyableMain = autoFixText;
         } else if (choice === '5') {
           const defaultOutDir = path.join(targetPath, 'scrdev-reports');
           const outDirAnswer = await session.question(
@@ -232,28 +254,68 @@ export async function startInteractiveMenu(): Promise<void> {
           fs.mkdirSync(outDir, { recursive: true });
           const mdPath = path.join(outDir, 'scrdev-report.md');
           const jsonPath = path.join(outDir, 'scrdev-report.json');
-          fs.writeFileSync(mdPath, formatMarkdownReport(report), 'utf-8');
+          const mdText = formatMarkdownReport(report);
+          fs.writeFileSync(mdPath, mdText, 'utf-8');
           fs.writeFileSync(jsonPath, JSON.stringify(report, null, 2), 'utf-8');
 
+          const termText = formatTerminalReport(report);
           console.log('');
-          console.log(formatTerminalReport(report));
+          console.log(termText);
           console.log('');
           console.log(`${ANSI.green}Laporan berhasil disimpan:${ANSI.reset}`);
           console.log(`  Markdown : ${ANSI.cyan}${mdPath}${ANSI.reset}`);
           console.log(`  JSON     : ${ANSI.cyan}${jsonPath}${ANSI.reset}`);
+          copyableMain = mdText;
+          copyablePrompt = autoFixText;
         }
       }
 
+      // Post-result action loop: press 'c' to copy, 'p' to copy AI Fix Prompt, Enter for menu, 0 to exit
       console.log('');
-      const again = await session.question(
-        `${ANSI.dim}Tekan Enter untuk kembali ke menu utama (atau ketik 0 untuk keluar): ${ANSI.reset}`
-      );
-      if (again === null) break;
-      const trimmedAgain = again.trim().toLowerCase();
-      if (trimmedAgain === '0' || trimmedAgain === 'q' || trimmedAgain === 'exit') {
-        console.log(`${ANSI.dim}Terima kasih telah menggunakan ScrDev.${ANSI.reset}`);
+      let shouldExit = false;
+      while (true) {
+        const promptHint = copyablePrompt
+          ? `${ANSI.cyan}[c]${ANSI.reset} Copy Hasil  |  ${ANSI.cyan}[p]${ANSI.reset} Copy AI Fix Prompt  |  ${ANSI.dim}[Enter] Menu Utama  |  [0] Keluar${ANSI.reset}: `
+          : `${ANSI.cyan}[c]${ANSI.reset} Copy ke Clipboard  |  ${ANSI.dim}[Enter] Menu Utama  |  [0] Keluar${ANSI.reset}: `;
+
+        const actionRaw = await session.question(promptHint);
+        if (actionRaw === null) {
+          shouldExit = true;
+          break;
+        }
+        const action = actionRaw.trim().toLowerCase();
+
+        if (action === 'c' || action === 'copy') {
+          const res = copyToClipboard(copyableMain);
+          if (res.ok) {
+            console.log(`${ANSI.green}✓ Berhasil disalin ke clipboard! Langsung Ctrl+V untuk menempel.${ANSI.reset}`);
+          } else {
+            console.log(`${ANSI.red}Gagal menyalin ke clipboard:${ANSI.reset} ${res.error || 'unknown error'}`);
+          }
+          continue;
+        }
+
+        if ((action === 'p' || action === 'prompt') && copyablePrompt) {
+          const res = copyToClipboard(copyablePrompt);
+          if (res.ok) {
+            console.log(`${ANSI.green}✓ AI Auto-Fix Prompt berhasil disalin ke clipboard! Langsung Ctrl+V ke AI.${ANSI.reset}`);
+          } else {
+            console.log(`${ANSI.red}Gagal menyalin ke clipboard:${ANSI.reset} ${res.error || 'unknown error'}`);
+          }
+          continue;
+        }
+
+        if (action === '0' || action === 'q' || action === 'exit') {
+          console.log(`${ANSI.dim}Terima kasih telah menggunakan ScrDev.${ANSI.reset}`);
+          shouldExit = true;
+          break;
+        }
+
+        // Enter or anything else -> return to main menu
         break;
       }
+
+      if (shouldExit) break;
     }
   } finally {
     session.close();

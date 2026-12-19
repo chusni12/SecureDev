@@ -7,7 +7,7 @@ import type {
   SecurityScanOptions,
   SecurityStatus,
 } from './types.js';
-import { SCRDEV_VERSION, normalizePillarId } from './utils.js';
+import { SCRDEV_VERSION, normalizePillarId, resolveEffectiveProjectRoot } from './utils.js';
 import { detectProjectStack } from './stack-detector.js';
 import { auditDatabaseSecurity } from './scanners/database/index.js';
 import { auditApiSecrets } from './scanners/api-secrets.js';
@@ -31,12 +31,13 @@ export async function runSecurityAudit(
   rawProjectPath: string,
   options: SecurityScanOptions = {}
 ): Promise<SecurityAuditReport> {
-  const projectPath = path.resolve(rawProjectPath || process.cwd());
+  const initialPath = path.resolve(rawProjectPath || process.cwd());
 
-  if (!fs.existsSync(projectPath)) {
-    throw new Error(`Direktori proyek tidak ditemukan: ${projectPath}`);
+  if (!fs.existsSync(initialPath)) {
+    throw new Error(`Direktori proyek tidak ditemukan: ${initialPath}`);
   }
 
+  const { resolvedPath: projectPath } = resolveEffectiveProjectRoot(initialPath);
   const detectedStack = detectProjectStack(projectPath);
 
   const normalizedInput = (options.pillars || [])

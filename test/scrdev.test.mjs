@@ -326,7 +326,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.0.0');
+  assert.equal(ver.stdout.trim(), '2.1.0');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -355,6 +355,40 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
   const toolNames = lines[1].result.tools.map((t) => t.name);
   assert.deepEqual(toolNames, ['scrdev_scan', 'scrdev_autofix_prompt', 'scrdev_detect_stack']);
   assert.ok(lines[2].result.content[0].text.includes('TypeScript'));
+});
+
+test('Auto-unwraps nested ZIP wrapper folder, ignores re-added SQL column & static style CSS', async () => {
+  const dir = createTempProject({
+    'repo-main/package.json': JSON.stringify({
+      dependencies: { '@supabase/supabase-js': '^2.0.0', react: '^19.0.0' },
+      scripts: { build: 'echo ok' },
+    }),
+    'repo-main/supabase/migrations/001_reset.sql': `
+      CREATE TABLE public.banners (id uuid primary key, position_x numeric);
+      ALTER TABLE public.banners ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.banners DROP COLUMN IF EXISTS position_x;
+      ALTER TABLE public.banners ADD COLUMN position_x numeric DEFAULT 50;
+    `,
+    'repo-main/src/Banner.tsx': `
+      export function Banner({ supabase }: any) {
+        supabase.from('banners').update({ position_x: 10 });
+        return (
+          <>
+            <style dangerouslySetInnerHTML={{ __html: \`@keyframes shake { 0% { opacity: 1; } }\` }} />
+            <script dangerouslySetInnerHTML={{ __html: \`console.log("ok")\` }} />
+          </>
+        );
+      }
+    `,
+  });
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.projectPath, path.join(dir, 'repo-main'));
+    assert.equal(report.overallStatus, 'passed', JSON.stringify(report.pillars, null, 2));
+    assert.equal(report.overallScore, 100);
+  } finally {
+    cleanup(dir);
+  }
 });
 
 test('Interactive menu sanitizes pasted paths and executes guided flows', () => {

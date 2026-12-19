@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import type { SecurityPillarId, SecurityPillarInput } from './types.js';
 
-export const SCRDEV_VERSION = '2.0.0';
+export const SCRDEV_VERSION = '2.1.0';
 
 export const DEFAULT_EXCLUDE_DIRS = new Set([
   'node_modules',
@@ -56,6 +57,111 @@ export const CONFIG_AND_CODE_EXTS = new Set([
   '.yaml',
   '.yml',
 ]);
+
+export function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+/**
+ * Copies text to the OS clipboard using built-in platform tools (zero dependencies).
+ * Uses UTF-8 safe PowerShell Set-Clipboard on Windows, pbcopy on macOS, and wl-copy/xclip/xsel on Linux.
+ */
+export function copyToClipboard(text: string): { ok: boolean; method?: string; error?: string } {
+  const platform = process.platform;
+  try {
+    if (platform === 'win32') {
+      const ps = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $v = [Console]::In.ReadToEnd(); Set-Clipboard -Value $v',
+        ],
+        { input: text, encoding: 'utf-8', timeout: 5000 }
+      );
+      if (ps.status === 0) return { ok: true, method: 'PowerShell Set-Clipboard' };
+
+      const clip = spawnSync('clip', [], { input: text, encoding: 'utf-8', timeout: 3000 });
+      if (clip.status === 0) return { ok: true, method: 'clip' };
+      return { ok: false, error: ps.stderr || clip.stderr || 'Gagal mengakses clipboard Windows.' };
+    }
+
+    if (platform === 'darwin') {
+      const res = spawnSync('pbcopy', [], { input: text, encoding: 'utf-8', timeout: 3000 });
+      if (res.status === 0) return { ok: true, method: 'pbcopy' };
+      return { ok: false, error: res.stderr || 'Gagal menjalankan pbcopy.' };
+    }
+
+    // Linux / WSL
+    const linuxCmds: Array<[string, string[]]> = [
+      ['wl-copy', []],
+      ['xclip', ['-selection', 'clipboard']],
+      ['xsel', ['--clipboard', '--input']],
+      ['clip.exe', []],
+    ];
+    for (const [cmd, args] of linuxCmds) {
+      const res = spawnSync(cmd, args, { input: text, encoding: 'utf-8', timeout: 3000 });
+      if (res.status === 0) return { ok: true, method: cmd };
+    }
+    return { ok: false, error: 'Tidak ditemukan utilitas clipboard (wl-copy / xclip / xsel).' };
+  } catch (err: unknown) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const PROJECT_MANIFEST_MARKERS = [
+  'package.json',
+  'supabase',
+  'wrangler.toml',
+  'wrangler.jsonc',
+  'wrangler.json',
+  'firebase.json',
+  'firestore.rules',
+  'prisma',
+  'docker-compose.yml',
+  'docker-compose.yaml',
+  'compose.yml',
+  'Dockerfile',
+  'go.mod',
+  'requirements.txt',
+  'pyproject.toml',
+  'Cargo.toml',
+  'composer.json',
+];
+
+function hasProjectManifest(dir: string): boolean {
+  return PROJECT_MANIFEST_MARKERS.some((marker) => fs.existsSync(path.join(dir, marker)));
+}
+
+/**
+ * Automatically unwraps single-child GitHub ZIP wrapper directories
+ * (e.g. `my-repo-main/my-repo-main/package.json` -> `my-repo-main/my-repo-main`).
+ */
+export function resolveEffectiveProjectRoot(rawDir: string): {
+  resolvedPath: string;
+  unwrappedFrom?: string;
+} {
+  const abs = path.resolve(rawDir || process.cwd());
+  if (!fs.existsSync(abs)) return { resolvedPath: abs };
+  if (hasProjectManifest(abs)) return { resolvedPath: abs };
+
+  try {
+    const entries = fs
+      .readdirSync(abs, { withFileTypes: true })
+      .filter((e) => !e.name.startsWith('.') && e.name !== '__MACOSX');
+    const subdirs = entries.filter((e) => e.isDirectory());
+    if (subdirs.length === 1) {
+      const child = path.join(abs, subdirs[0].name);
+      if (hasProjectManifest(child)) {
+        return { resolvedPath: child, unwrappedFrom: abs };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { resolvedPath: abs };
+}
 
 export function normalizePillarId(input: string): SecurityPillarId | null {
   const cleaned = input.trim().toLowerCase() as SecurityPillarInput;

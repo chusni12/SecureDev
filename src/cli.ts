@@ -11,7 +11,7 @@ import { startSecurityServer } from './server.js';
 import { startMcpStdioServer } from './mcp.js';
 import { startInteractiveMenu } from './interactive.js';
 import type { SecurityPillarId } from './types.js';
-import { SCRDEV_VERSION, normalizePillarId } from './utils.js';
+import { SCRDEV_VERSION, copyToClipboard, normalizePillarId, stripAnsi } from './utils.js';
 
 interface ParsedArgs {
   command: string;
@@ -92,6 +92,7 @@ Penggunaan:
 Opsi 'scan':
   --json                        Cetak laporan JSON lengkap ke stdout
   --prompt                      Cetak prompt Auto-Fix AI siap tempel ke stdout
+  --copy                        Otomatis salin output ke clipboard
   --md <file>                   Simpan laporan Markdown ke <file>
   --out <file>                  Simpan laporan JSON ke <file>
   --pillar <id1,id2>            Filter pilar (database-security,api-secrets,vulnerable-dependencies,build-integrity)
@@ -184,12 +185,23 @@ async function main(): Promise<void> {
     fs.writeFileSync(mdPath, formatMarkdownReport(report), 'utf-8');
   }
 
+  let printedOutput = '';
   if (flags.json === true) {
-    console.log(JSON.stringify(report, null, 2));
+    printedOutput = JSON.stringify(report, null, 2);
   } else if (flags.prompt === true) {
-    console.log(formatAutoFixPrompt(report));
+    printedOutput = formatAutoFixPrompt(report);
   } else {
-    console.log(formatTerminalReport(report));
+    printedOutput = formatTerminalReport(report);
+  }
+  console.log(printedOutput);
+
+  if (flags.copy === true) {
+    const clipRes = copyToClipboard(stripAnsi(printedOutput));
+    if (clipRes.ok) {
+      console.error('[ScrDev] Output berhasil disalin ke clipboard.');
+    } else {
+      console.error(`[ScrDev Warning] Gagal menyalin ke clipboard: ${clipRes.error || 'unknown'}`);
+    }
   }
 
   if (flags.strict === true && report.overallStatus !== 'passed') {

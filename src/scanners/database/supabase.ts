@@ -457,19 +457,34 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         continue;
       }
 
-      // 10. ALTER TABLE ... DROP COLUMN
-      const dropColRegex =
-        /ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)[\s\S]*?\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?("?[a-zA-Z0-9_]+"?)/gi;
-      let dropColMatch: RegExpExecArray | null;
-      while ((dropColMatch = dropColRegex.exec(sql)) !== null) {
-        const norm = normalizeSqlTableName(dropColMatch[1]);
-        const colName = dropColMatch[2].replace(/"/g, '').toLowerCase();
-        droppedColumns.set(`${norm.full}::${colName}`, {
-          table: norm.full,
-          column: colName,
-          file: relFile,
-          line: stmt.startLine,
-        });
+      // 10. ALTER TABLE ... DROP COLUMN & ADD COLUMN Tracker
+      const alterTableMatch = sql.match(
+        /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"?[a-zA-Z0-9_]+"?\.)?"?[a-zA-Z0-9_]+"?)([\s\S]*)$/i
+      );
+      if (alterTableMatch) {
+        const norm = normalizeSqlTableName(alterTableMatch[1]);
+        const alterBody = alterTableMatch[2];
+
+        const dropColClauseRegex = /\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?("?[a-zA-Z0-9_]+"?)/gi;
+        let dropColMatch: RegExpExecArray | null;
+        while ((dropColMatch = dropColClauseRegex.exec(alterBody)) !== null) {
+          const colName = dropColMatch[1].replace(/"/g, '').toLowerCase();
+          droppedColumns.set(`${norm.full}::${colName}`, {
+            table: norm.full,
+            column: colName,
+            file: relFile,
+            line: stmt.startLine,
+          });
+        }
+
+        const addColClauseRegex = /\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?("?[a-zA-Z0-9_]+"?)\s+[a-zA-Z]/gi;
+        let addColMatch: RegExpExecArray | null;
+        while ((addColMatch = addColClauseRegex.exec(alterBody)) !== null) {
+          const colName = addColMatch[1].replace(/"/g, '').toLowerCase();
+          if (colName !== 'constraint' && colName !== 'primary' && colName !== 'unique' && colName !== 'foreign' && colName !== 'check') {
+            droppedColumns.delete(`${norm.full}::${colName}`);
+          }
+        }
       }
 
       // 11. PostgreSQL 42703 undefined_column regression scanner
