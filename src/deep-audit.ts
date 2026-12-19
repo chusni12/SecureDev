@@ -104,14 +104,15 @@ export function clampBatchSize(raw?: number): number {
 
 export function parseTokenBudget(raw?: string | number): number {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.max(20_000, Math.min(1_000_000, Math.round(raw)));
+    const val = raw > 0 && raw <= 1000 ? raw * 1_000 : raw;
+    return Math.max(20_000, Math.min(1_000_000, Math.round(val)));
   }
   if (typeof raw === 'string') {
     const cleaned = raw.trim().toLowerCase();
     const m = cleaned.match(/^(\d+(?:\.\d+)?)\s*(k|m)?$/);
     if (m) {
       const num = parseFloat(m[1]);
-      const mult = m[2] === 'm' ? 1_000_000 : m[2] === 'k' ? 1_000 : 1;
+      const mult = m[2] === 'm' ? 1_000_000 : m[2] === 'k' ? 1_000 : num > 0 && num <= 1000 ? 1_000 : 1;
       return Math.max(20_000, Math.min(1_000_000, Math.round(num * mult)));
     }
   }
