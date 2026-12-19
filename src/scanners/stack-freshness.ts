@@ -404,6 +404,7 @@ export interface LiveOutdatedPackage {
   wanted: string;
   latest: string;
   majorBehind: number;
+  isDevDependency: boolean;
 }
 
 const HIGH_PRIORITY_SECURITY_PKGS = new Set([
@@ -426,15 +427,23 @@ const HIGH_PRIORITY_SECURITY_PKGS = new Set([
   'zod',
   'ethers',
   'stripe',
-  'typescript',
 ]);
 
 export async function checkLiveOutdatedDependencies(
   targetDir: string,
   stack: StackProfile
 ): Promise<LiveOutdatedPackage[]> {
-  if (!fs.existsSync(path.join(targetDir, 'package.json'))) return [];
+  const pkgPath = path.join(targetDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) return [];
   if (!fs.existsSync(path.join(targetDir, 'node_modules'))) return [];
+
+  const prodDeps = new Set<string>();
+  try {
+    const pkgJson = JSON.parse(readFileSafe(pkgPath) || '{}') as { dependencies?: Record<string, string> };
+    for (const k of Object.keys(pkgJson.dependencies || {})) prodDeps.add(k);
+  } catch {
+    // ignore
+  }
 
   let cmd = 'npm outdated --json';
   if (stack.packageManager === 'pnpm') {
@@ -471,6 +480,7 @@ export async function checkLiveOutdatedDependencies(
           wanted: info.wanted || info.current,
           latest: info.latest,
           majorBehind,
+          isDevDependency: !prodDeps.has(name),
         });
       }
     }
@@ -516,7 +526,7 @@ export function buildStackFreshnessFindings(
 
   if (liveOutdated.length > 0) {
     const coreLagging = liveOutdated.filter(
-      (p) => HIGH_PRIORITY_SECURITY_PKGS.has(p.name) && p.majorBehind >= 2
+      (p) => !p.isDevDependency && HIGH_PRIORITY_SECURITY_PKGS.has(p.name) && p.majorBehind >= 2
     );
 
     if (coreLagging.length > 0) {
