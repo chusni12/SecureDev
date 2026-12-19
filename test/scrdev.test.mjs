@@ -330,7 +330,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.4.0');
+  assert.equal(ver.stdout.trim(), '2.5.0');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -701,6 +701,172 @@ CMD ["node", "index.js"]
     const depIds = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
     assert.ok(depIds.includes('freshness-deprecated--google-generative-ai'));
     assert.ok(depIds.includes('freshness-deno-std-legacy'));
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test('v2.5.0 rules detect Cloudflare R2 unfiltered proxy & missing nosniff/CSP, system_settings public read, moderator->admin escalation, SQL hardcoded Bearer JWT, multi-role .single(), and SSR stored-URL SSRF (and clear when hardened)', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({
+      dependencies: { '@supabase/supabase-js': '^2.90.0', hono: '^4.7.0' },
+      devDependencies: { wrangler: '^4.0.0' },
+    }),
+    'wrangler.toml': `
+      name = "cdn-worker"
+      [[r2_buckets]]
+      binding = "R2_BUCKET"
+      bucket_name = "assets"
+    `,
+    'cloudflare-worker/cdn-proxy.js': `
+      export default {
+        async fetch(request, env) {
+          const url = new URL(request.url);
+          const key = url.pathname.slice(1);
+          const obj = await env.R2_BUCKET.get(key);
+          if (!obj) return new Response('Not Found', { status: 404 });
+          return new Response(obj.body, { headers: { 'Cache-Control': 'public, max-age=3600' } });
+        }
+      };
+    `,
+    'supabase/migrations/001_v25_vuln.sql': `
+      CREATE TABLE public.system_settings (key text primary key, value text);
+      ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY "Anyone can view system settings" ON public.system_settings FOR SELECT USING (true);
+
+      CREATE TABLE public.pending_users (id uuid primary key, role text);
+      ALTER TABLE public.pending_users ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY "Moderators update pending" ON public.pending_users FOR UPDATE USING (public.has_role(auth.uid(), 'moderator'));
+
+      CREATE OR REPLACE FUNCTION public.notify_hook() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+      BEGIN
+        BEGIN
+          PERFORM net.http_post(
+            url := 'https://example.com/hook',
+            headers := jsonb_build_object('Authorization', 'Bearer eyJhbGciOiJIUzI1NiI...oZRw')
+          );
+        EXCEPTION WHEN OTHERS THEN
+          RAISE WARNING 'err';
+        END;
+        RETURN NEW;
+      END;
+      $$;
+    `,
+    'supabase/functions/approve-user/index.ts': `
+      export async function approve(supabase: any, callerId: string, pendingUser: { role: string }) {
+        const { data: roleRow } = await supabase.from('user_roles').select('role').eq('user_id', callerId).single();
+        if (roleRow?.role !== 'moderator' && roleRow?.role !== 'admin') return new Response('Forbidden', { status: 403 });
+        await supabase.from('user_roles').insert({ user_id: 'target', role: pendingUser.role });
+        return new Response('ok');
+      }
+    `,
+    'src/routes/api/public/cover.ts': `
+      export async function handler(article: { cover_url: string }) {
+        const upstream = await fetch(article.cover_url);
+        return new Response(upstream.body);
+      }
+    `,
+  });
+
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+
+    assert.ok(ids.some((id) => id.startsWith('cf-worker-r2-public-unfiltered-proxy-')), `missing cf r2 proxy in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('cf-worker-cdn-missing-nosniff-csp-')), `missing cf nosniff/csp in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('rls-dangerous-policy-system_settings-')), `missing system_settings read in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('db-rls-moderator-role-escalation-pending_users-')), `missing moderator escalation in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('db-sql-hardcoded-bearer-jwt-')), `missing sql jwt in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('auth-multi-role-single-lockout-')), `missing multi-role single in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('auth-role-approval-escalation-')), `missing approval escalation in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('web-ssr-stored-url-ssrf-')), `missing ssr ssrf in ${ids.join(', ')}`);
+
+    // Harden all 8 items and confirm every single one clears cleanly (Score 100/100)
+    fs.writeFileSync(
+      path.join(dir, 'cloudflare-worker/cdn-proxy.js'),
+      `
+        const PRIVATE_R2_PREFIXES = ['deliverables/', 'private/'];
+        export default {
+          async fetch(request, env) {
+            const url = new URL(request.url);
+            const key = decodeURIComponent(url.pathname).replace(/^\\/+/, '');
+            if (key.includes('..') || PRIVATE_R2_PREFIXES.some((p) => key.startsWith(p))) {
+              return new Response('Forbidden', { status: 403 });
+            }
+            const obj = await env.R2_BUCKET.get(key);
+            if (!obj) return new Response('Not Found', { status: 404 });
+            const headers = new Headers();
+            headers.set('X-Content-Type-Options', 'nosniff');
+            headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+            headers.set('Content-Disposition', 'attachment');
+            return new Response(obj.body, { headers });
+          }
+        };
+      `,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(dir, 'supabase/migrations/002_v25_fix.sql'),
+      `
+        DROP POLICY IF EXISTS "Anyone can view system settings" ON public.system_settings;
+        DROP POLICY IF EXISTS "Moderators update pending" ON public.pending_users;
+        CREATE POLICY "Moderators update pending" ON public.pending_users FOR UPDATE
+          USING (public.has_role(auth.uid(), 'moderator'))
+          WITH CHECK (public.has_role(auth.uid(), 'moderator') AND role IN ('user', 'member'));
+
+        CREATE OR REPLACE FUNCTION public.notify_hook() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+        DECLARE v_key text;
+        BEGIN
+          BEGIN
+            SELECT decrypted_secret INTO v_key FROM vault.decrypted_secrets WHERE name = 'INTERNAL_API_KEY' LIMIT 1;
+            PERFORM net.http_post(
+              url := 'https://example.com/hook',
+              headers := jsonb_build_object('x-internal-key', v_key)
+            );
+          EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'err';
+          END;
+          RETURN NEW;
+        END;
+        $$;
+      `,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(dir, 'supabase/functions/approve-user/index.ts'),
+      `
+        const ALLOWED_APPROVAL_ROLES = new Set(['user', 'member']);
+        export async function approve(supabase: any, callerId: string, pendingUser: { role: string }) {
+          const { data: roles } = await supabase.from('user_roles').select('role').eq('user_id', callerId);
+          const isAllowed = (roles || []).some((r: any) => r.role === 'moderator' || r.role === 'admin');
+          if (!isAllowed) return new Response('Forbidden', { status: 403 });
+          if (!ALLOWED_APPROVAL_ROLES.has(pendingUser.role)) return new Response('Forbidden', { status: 403 });
+          await supabase.from('user_roles').insert({ user_id: 'target', role: pendingUser.role });
+          return new Response('ok');
+        }
+      `,
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(dir, 'src/routes/api/public/cover.ts'),
+      `
+        const ALLOWED_HOSTS = new Set(['cdn.example.com']);
+        export async function handler(article: { cover_url: string }) {
+          const parsed = new URL(article.cover_url);
+          if (parsed.protocol !== 'https:' || !ALLOWED_HOSTS.has(parsed.hostname)) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          const upstream = await fetch(parsed.toString(), { signal: AbortSignal.timeout(5000) });
+          return new Response(upstream.body);
+        }
+      `,
+      'utf-8'
+    );
+
+    const fixedReport = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(fixedReport.overallStatus, 'passed', JSON.stringify(fixedReport.pillars.flatMap((p) => p.findings), null, 2));
+    assert.equal(fixedReport.overallScore, 100);
   } finally {
     cleanup(dir);
   }

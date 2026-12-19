@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { SecurityPillarId, SecurityPillarInput } from './types.js';
 
-export const SCRDEV_VERSION = '2.4.0';
+export const SCRDEV_VERSION = '2.5.0';
 
 export const DEFAULT_EXCLUDE_DIRS = new Set([
   'node_modules',
@@ -782,6 +782,16 @@ const SENSITIVE_PRIVATE_TABLES = new Set([
   'verification_codes',
   'sessions',
   'credentials',
+  'system_settings',
+  'internal_settings',
+  'admin_settings',
+  'payment_settings',
+  'webhook_secrets',
+  'secrets',
+  'secret_configs',
+  'pending_users',
+  'staff_invitations',
+  'admin_invitations',
 ]);
 
 const PUBLIC_LOOKUP_TABLES = new Set(['user_links']);

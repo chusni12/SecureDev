@@ -188,6 +188,79 @@ export async function scanCloudflare(targetDir: string): Promise<SubScannerResul
       hasWarning = true;
       penalty += 15;
     }
+
+    // 3C & 3D. Cloudflare Worker public R2 / storage CDN proxy hardening checks
+    const isCfWorkerHandler =
+      /(?:export\s+default\s*\{[\s\S]{0,160}?\bfetch\s*\(|addEventListener\s*\(\s*['"]fetch['"])/.test(content);
+    if (isCfWorkerHandler) {
+      const r2GetMatch =
+        /\benv\s*\.\s*([A-Za-z0-9_]*(?:R2|BUCKET|STORAGE|MEDIA|ASSETS|FILES|CDN)[A-Za-z0-9_]*)\s*\.\s*get\s*\(/i.exec(
+          content
+        );
+      const proxiesRemoteStorage =
+        /\/storage\/v1\/object\/|r2\.cloudflarestorage\.com/i.test(content);
+
+      // 3C. Public R2 proxy without path-traversal guard + prefix/auth ACL (paywall/private object bypass)
+      if (r2GetMatch && /\bpathname\b/i.test(content)) {
+        const hasTraversalGuard =
+          /(?:includes\s*\(\s*['"]\.\.['"]\)|indexOf\s*\(\s*['"]\.\.['"]\)|\/\\\.\\\.\/|['"]\.\.['"]|safeDecodePath|sanitizeKey|isSafeKey)/i.test(
+            content
+          );
+        const hasAccessOrPrefixGuard =
+          /(?:PRIVATE_[A-Z0-9_]*PREFIX|BLOCKED_[A-Z0-9_]*PREFIX|ALLOWED_[A-Z0-9_]*PREFIX|PUBLIC_[A-Z0-9_]*PREFIX|DENY_[A-Z0-9_]*PREFIX|FORBIDDEN_[A-Z0-9_]*|isPrivate[A-Za-z0-9_]*|isBlocked[A-Za-z0-9_]*|isAllowed[A-Za-z0-9_]*|verifyApiKey|verifySignature|authorization|x-api-key|crypto\.subtle|jwt)/i.test(
+            content
+          );
+
+        if (!hasTraversalGuard || !hasAccessOrPrefixGuard) {
+          const line = getLineNumber(content, r2GetMatch.index);
+          findings.push({
+            id: `cf-worker-r2-public-unfiltered-proxy-${path.basename(relFile)}-${line}`,
+            category: 'database-security',
+            provider: 'cloudflare-r2',
+            cwe: 'CWE-284',
+            level: 'critical',
+            title: '[Cloudflare R2] Worker Proxy R2 Publik Tanpa Blokir Prefix Privat / Path Traversal',
+            detail: `${relFile}:${line} menyajikan objek dari bucket R2 ('env.${r2GetMatch[1]}') berdasarkan URL path tanpa verifikasi otorisasi, allowlist/blocklist prefix privat, atau sanitasi path traversal ('..'). File privat/berbayar di bucket yang sama dapat diunduh publik langsung lewat CDN.`,
+            file: relFile,
+            line,
+            remediation:
+              'Tolak segmen traversal (`..`, `%2e`, `\\`, control chars) dan terapkan allowlist prefix publik atau blocklist seluruh prefix privat (`deliverables/`, `private/`, `exclusive-content/`, dll.) yang selaras dengan API signed-URL Anda.',
+          });
+          hasCritical = true;
+          penalty += 35;
+        }
+      }
+
+      // 3D. Storage/CDN Worker serving object/upstream body without nosniff + active-content CSP/attachment guard (Stored XSS)
+      if (r2GetMatch || proxiesRemoteStorage) {
+        const respBodyMatch = /\bnew\s+Response\s*\(\s*[a-zA-Z0-9_?.]+\.body\b/.exec(content);
+        if (respBodyMatch) {
+          const hasNoSniff = /X-Content-Type-Options[\s\S]{0,40}nosniff/i.test(content);
+          const hasActiveContentGuard =
+            /(?:Content-Security-Policy[\s\S]{0,60}sandbox|Content-Disposition[\s\S]{0,40}attachment|text\/html[\s\S]{0,80}image\/svg\+xml)/i.test(
+              content
+            );
+          if (!hasNoSniff || !hasActiveContentGuard) {
+            const line = getLineNumber(content, respBodyMatch.index);
+            findings.push({
+              id: `cf-worker-cdn-missing-nosniff-csp-${path.basename(relFile)}-${line}`,
+              category: 'database-security',
+              provider: 'cloudflare-r2',
+              cwe: 'CWE-79',
+              level: 'warning',
+              title: '[Cloudflare CDN] Worker Proxy Storage Tanpa Header nosniff / Sandbox CSP (Risiko Stored XSS)',
+              detail: `${relFile}:${line} menyajikan body objek storage/CDN tanpa header \`X-Content-Type-Options: nosniff\` dan proteksi konten aktif (\`Content-Security-Policy: default-src 'none'; sandbox\` / \`Content-Disposition: attachment\` untuk HTML/SVG/JS).`,
+              file: relFile,
+              line,
+              remediation:
+                'Setel `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src \'none\'; sandbox`, dan paksa `Content-Disposition: attachment` + `application/octet-stream` untuk tipe HTML/SVG/JS/XML.',
+            });
+            hasWarning = true;
+            penalty += 15;
+          }
+        }
+      }
+    }
   }
 
   if (findings.length === 0) {

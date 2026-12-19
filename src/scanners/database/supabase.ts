@@ -171,6 +171,12 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     line: number;
   }
 
+  interface HardcodedJwtFnState {
+    name: string;
+    file: string;
+    line: number;
+  }
+
   function normalizeSqlParamSignature(rawParams: string): string {
     const trimmed = rawParams.trim();
     if (!trimmed) return '()';
@@ -240,6 +246,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
   const negativePriceMintMap = new Map<string, NegativePriceMintState>();
   const bolaRpcMap = new Map<string, BolaRpcState>();
   const secDefinerOverloads = new Map<string, Map<string, OverloadSignatureState>>();
+  const hardcodedJwtFnMap = new Map<string, HardcodedJwtFnState>();
   const revokedFromPublicSet = new Set<string>();
 
   for (const filePath of sqlFiles) {
@@ -618,6 +625,16 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         } else {
           bolaRpcMap.delete(normFn.full);
         }
+        // 8G. Hardcoded Bearer JWT literal inside active SQL function / HTTP trigger
+        if (/['"]Bearer\s+eyJ[A-Za-z0-9_.\-]{8,}['"]/i.test(sql)) {
+          hardcodedJwtFnMap.set(normFn.full, {
+            name: normFn.full,
+            file: relFile,
+            line: stmt.startLine,
+          });
+        } else {
+          hardcodedJwtFnMap.delete(normFn.full);
+        }
         continue;
       }
 
@@ -646,6 +663,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
           balanceRaceRpcMap.delete(normFn.full);
           negativePriceMintMap.delete(normFn.full);
           bolaRpcMap.delete(normFn.full);
+          hardcodedJwtFnMap.delete(normFn.full);
         }
         continue;
       }
@@ -855,6 +873,38 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         }
       }
     }
+
+    // 6B. Moderator / non-admin staff UPDATE/ALL policy on user/approval/role table without WITH CHECK locking role column
+    const isRoleBearingApprovalTable =
+      /^(?:pending_users|user_roles|profiles|users|accounts|staff_invitations|invitations)$/i.test(pol.table);
+    if (
+      isRoleBearingApprovalTable &&
+      (pol.command === 'UPDATE' || pol.command === 'ALL') &&
+      /(?:'moderator'|'staff'|'editor'|'support'|'manager'|\bis_moderator\b|\bis_staff\b)/i.test(pol.usingExpr || '')
+    ) {
+      const wc = pol.withCheckExpr || '';
+      const restrictsRole =
+        wc.length > 0 &&
+        !isAlwaysTrueExpr(wc) &&
+        (/\brole\b/i.test(wc) || /\bis_admin\s*\(/i.test(wc) && !/(?:'moderator'|'staff'|'editor')/i.test(wc));
+      if (!restrictsRole) {
+        dangerousPolicyCount++;
+        findings.push({
+          id: `db-rls-moderator-role-escalation-${pol.table}-${pol.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          category: 'database-security',
+          provider: 'supabase',
+          cwe: 'CWE-269',
+          level: 'critical',
+          title: `[Supabase] Eskalasi Role pada Policy ${pol.command} '${pol.fullTable}' Tanpa WITH CHECK Pembatas Role`,
+          detail: `Policy "${pol.name}" (${pol.file}:${pol.line}) memberi izin ${pol.command} ke moderator/staff pada '${pol.fullTable}' tanpa klausa \`WITH CHECK\` yang membatasi nilai kolom \`role\`, sehingga moderator dapat menaikkan akun menjadi \`admin\`.`,
+          file: pol.file,
+          line: pol.line,
+          remediation: `Tambahkan \`WITH CHECK (... AND role IN ('user', ...))\` agar role non-admin tidak dapat mengubah target menjadi \`admin\`/\`superadmin\`.`,
+        });
+        hasCritical = true;
+        penalty += 30;
+      }
+    }
   }
 
   for (const fn of secDefinerFunctions.values()) {
@@ -1008,6 +1058,23 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     }
   }
 
+  for (const jwtFn of hardcodedJwtFnMap.values()) {
+    findings.push({
+      id: `db-sql-hardcoded-bearer-jwt-${jwtFn.name.replace(/[^a-z0-9]+/gi, '-')}`,
+      category: 'database-security',
+      provider: 'supabase',
+      cwe: 'CWE-798',
+      level: 'critical',
+      title: `[Supabase] Bearer JWT Hardcoded di Dalam Fungsi SQL '${jwtFn.name}'`,
+      detail: `Fungsi '${jwtFn.name}' pada ${jwtFn.file}:${jwtFn.line} menanamkan literal \`Bearer <jwt>\` langsung di body SQL (misal pada panggilan \`net.http_post\`), yang membocorkan kredensial ke migrasi Git atau menyebabkan error autentikasi permanen jika token terpotong/kedaluwarsa.`,
+      file: jwtFn.file,
+      line: jwtFn.line,
+      remediation: `Hapus literal Bearer JWT dari SQL dan muat kunci internal secara aman dari Supabase Vault (\`vault.decrypted_secrets\`).`,
+    });
+    hasCritical = true;
+    penalty += 35;
+  }
+
   const allColumnRegressions = [...columnRegressionFindings, ...viewColumnRegressions.values()];
   for (const cr of allColumnRegressions) {
     findings.push({
@@ -1090,6 +1157,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     authMetaBypassMap.size === 0 &&
     negativePriceMintMap.size === 0 &&
     bolaRpcCount === 0 &&
+    hardcodedJwtFnMap.size === 0 &&
     allColumnRegressions.length === 0
   ) {
     findings.push({

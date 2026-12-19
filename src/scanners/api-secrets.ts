@@ -666,6 +666,112 @@ export async function auditApiSecrets(
           markWarning(15);
         }
       }
+
+      // 4M. Multi-role table queried with .single() / .maybeSingle() without filtering a specific role (PGRST116 auth lockout)
+      const multiRoleSingleRegex =
+        /\.from\(\s*['"](?:user_roles|account_roles|member_roles)['"]\s*\)([\s\S]{0,220}?)\.(?:single|maybeSingle)\s*\(\s*\)/g;
+      let mrMatch: RegExpExecArray | null;
+      while ((mrMatch = multiRoleSingleRegex.exec(content)) !== null) {
+        const chain = mrMatch[1];
+        if (!/\.(?:eq|in)\(\s*['"]role['"]|\.limit\(\s*1\s*\)/i.test(chain)) {
+          const line = getLineNumber(content, mrMatch.index);
+          pushUniqueFinding({
+            id: `auth-multi-role-single-lockout-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            cwe: 'CWE-863',
+            level: 'warning',
+            title: '[Supabase] Query Tabel Multi-Role Memakai .single()/.maybeSingle() Tanpa Filter Role',
+            detail: `${relFile}:${line} memanggil \`.single()\`/\`.maybeSingle()\` pada tabel multi-role tanpa filter \`.eq('role', ...)\`/\`.in('role', ...)\`. Jika user memiliki lebih dari 1 role (misal user + admin), PostgREST mengembalikan error PGRST116 sehingga pengecekan otorisasi gagal atau terkunci.`,
+            file: relFile,
+            line,
+            remediation:
+              'Ambil seluruh baris role sebagai array lalu cek `roles.some(...)`, atau filter spesifik `.in("role", ["admin", "moderator"])` / `.eq("role", "admin")`.',
+          });
+          markWarning(15);
+          break;
+        }
+      }
+
+      // 4N. Server-side approval / invite handler letting non-admin (moderator/staff) assign unbounded role
+      const normRel = relFile.replace(/\\/g, '/').toLowerCase();
+      const isServerHandlerFile =
+        /(?:^|\/)(?:supabase\/functions|routes\/api|pages\/api|app\/api|server|backend|controllers|handlers|cloudflare-worker|workers?)\//.test(
+          normRel
+        );
+      if (
+        isServerHandlerFile &&
+        /(?:['"]moderator['"]|['"]staff['"]|['"]editor['"])/i.test(content)
+      ) {
+        const unboundedRoleAssign =
+          /\brole\s*:\s*(?:pendingUser|pending|applicant|invite|invitation|body|payload|input|req\.body)\s*\.\s*role\b/.exec(
+            content
+          );
+        if (unboundedRoleAssign) {
+          const hasRoleAllowlist =
+            /(?:ALLOWED_[A-Z0-9_]*ROLES|VALID_[A-Z0-9_]*ROLES|NON_ADMIN_ROLES|(?:pendingUser|pending|applicant|invite|invitation|body|payload|input|targetRole)[a-zA-Z0-9_?.]*\s*(?:===|!==)\s*['"]admin['"]|new\s+Set\s*\(\s*\[[^\]]*['"](?:user|member|seniman|kolektor|buyer|seller)['"])/i.test(
+              content
+            );
+          if (!hasRoleAllowlist) {
+            const line = getLineNumber(content, unboundedRoleAssign.index);
+            pushUniqueFinding({
+              id: `auth-role-approval-escalation-${path.basename(relFile)}-${line}`,
+              category: 'api-secrets',
+              provider: 'web-sast',
+              cwe: 'CWE-269',
+              level: 'critical',
+              title: 'Potensi Eskalasi Role (Moderator -> Admin) pada Handler Approval Tanpa Allowlist Role',
+              detail: `${relFile}:${line} mengizinkan moderator/staff mengeksekusi approval dan menyalin kolom \`role\` dinamis langsung dari data pending/payload tanpa allowlist role non-admin.`,
+              file: relFile,
+              line,
+              remediation:
+                'Batasi role yang boleh disetujui dengan allowlist eksplisit (misal `ALLOWED_APPROVAL_ROLES = new Set(["user", "member"])`) dan tolak tegas `admin`/`superadmin` dengan HTTP 403.',
+            });
+            markCritical(55);
+          }
+        }
+      }
+
+      // 4O. Server-side SSR / API proxy fetching a DB/stored URL without host allowlist or private-IP SSRF validation
+      if (isServerHandlerFile) {
+        const storedUrlFetchRegex =
+          /\bfetch\s*\(\s*([a-zA-Z0-9_?.]+\.)?(cover_url|image_url|avatar_url|thumbnail_url|banner_url|webhook_url|callback_url|redirect_url|source_url|target_url|media_url|coverUrl|imageUrl|avatarUrl|thumbnailUrl|webhookUrl|callbackUrl|targetUrl|upstreamUrl)\b/g;
+        let ssrfMatch: RegExpExecArray | null;
+        while ((ssrfMatch = storedUrlFetchRegex.exec(content)) !== null) {
+          const objPrefix = ssrfMatch[1] || '';
+          const varName = ssrfMatch[2];
+          // If it's a bare local variable (not obj.prop), skip if constructed directly from a trusted https:// or server-base template literal
+          if (!objPrefix) {
+            const trustedTemplateRe = new RegExp(
+              `(?:const|let|var)\\s+${varName}\\s*=\\s*\`(?:https:\\/\\/|\\$\\{[a-zA-Z0-9_.?]*(?:Base|Url|Origin|Host|Endpoint|SUPABASE)[a-zA-Z0-9_.?]*\\}\\/)`,
+              'i'
+            );
+            if (trustedTemplateRe.test(content)) continue;
+          }
+          const hasHostValidation =
+            /(?:ALLOWED_[A-Z0-9_]*HOSTS?|SAFE_[A-Z0-9_]*HOSTS?|isAllowedHost|isSafeUrl|resolveSafe[A-Za-z0-9_]*Url|isPrivateIp|isLocalOrPrivateHost|\.hostname\s*===|\.hostname\.endsWith\()/i.test(
+              content
+            );
+          if (!hasHostValidation) {
+            const line = getLineNumber(content, ssrfMatch.index);
+            pushUniqueFinding({
+              id: `web-ssr-stored-url-ssrf-${path.basename(relFile)}-${line}`,
+              category: 'api-secrets',
+              provider: 'web-sast',
+              cwe: 'CWE-918',
+              level: 'warning',
+              title: 'Potensi SSRF Server-Side: fetch() Langsung ke URL Tersimpan Tanpa Allowlist Host',
+              detail: `${relFile}:${line} memanggil \`fetch()\` langsung ke URL media/webhook dari database/payload tanpa memvalidasi allowlist hostname atau memblokir alamat jaringan internal/metadata cloud.`,
+              file: relFile,
+              line,
+              remediation:
+                'Parse URL dengan `new URL()`, wajibkan `https:`, cocokkan `hostname` terhadap allowlist host resmi (atau blokir IP loopback/private/link-local `169.254.169.254`), dan pasang timeout via `AbortSignal.timeout()`.',
+            });
+            markWarning(15);
+            break;
+          }
+        }
+      }
     }
   }
 
