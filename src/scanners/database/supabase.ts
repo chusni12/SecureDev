@@ -177,6 +177,13 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     line: number;
   }
 
+  interface StorageBucketState {
+    id: string;
+    isPublic: boolean;
+    file: string;
+    line: number;
+  }
+
   function normalizeSqlParamSignature(rawParams: string): string {
     const trimmed = rawParams.trim();
     if (!trimmed) return '()';
@@ -247,6 +254,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
   const bolaRpcMap = new Map<string, BolaRpcState>();
   const secDefinerOverloads = new Map<string, Map<string, OverloadSignatureState>>();
   const hardcodedJwtFnMap = new Map<string, HardcodedJwtFnState>();
+  const storageBucketStateMap = new Map<string, StorageBucketState>();
   const revokedFromPublicSet = new Set<string>();
 
   for (const filePath of sqlFiles) {
@@ -720,7 +728,61 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         }
       }
 
-      // 11. PostgreSQL 42703 undefined_column regression scanner
+      // 11. Track storage.buckets public flag chronologically (INSERT / UPDATE)
+      if (/\bstorage\.buckets\b/i.test(sql)) {
+        const insertBucketMatch = sql.match(
+          /^INSERT\s+INTO\s+storage\.buckets\s*\(([^)]+)\)\s*VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT([\s\S]*))?$/i
+        );
+        if (insertBucketMatch) {
+          const cols = insertBucketMatch[1].split(',').map((c) => c.replace(/["`\s]/g, '').toLowerCase());
+          const idIdx = cols.indexOf('id');
+          const pubIdx = cols.indexOf('public');
+          const valuesPart = insertBucketMatch[2];
+          const conflictPart = insertBucketMatch[3] || '';
+          const conflictPubMatch = conflictPart.match(/\bpublic\s*=\s*(true|false)\b/i);
+
+          const tupleRegex = /\(([^()]+)\)/g;
+          let tm: RegExpExecArray | null;
+          while ((tm = tupleRegex.exec(valuesPart)) !== null) {
+            const rawVals = tm[1].split(',').map((v) => v.trim());
+            const rawId = idIdx >= 0 ? rawVals[idIdx] : rawVals[0];
+            if (!rawId) continue;
+            const bucketId = rawId.replace(/^'|'$/g, '').toLowerCase();
+            if (!bucketId || bucketId.includes('(')) continue;
+            let isPub = false;
+            if (pubIdx >= 0 && rawVals[pubIdx]) {
+              isPub = /^true$/i.test(rawVals[pubIdx]);
+            }
+            if (conflictPubMatch) {
+              isPub = conflictPubMatch[1].toLowerCase() === 'true';
+            }
+            storageBucketStateMap.set(bucketId, { id: bucketId, isPublic: isPub, file: relFile, line: stmt.startLine });
+          }
+        }
+
+        const updateBucketMatch = sql.match(
+          /^UPDATE\s+storage\.buckets\s+SET\s+[\s\S]*?\bpublic\s*=\s*(true|false)\b[\s\S]*?\bWHERE\s+([\s\S]+)$/i
+        );
+        if (updateBucketMatch) {
+          const isPub = updateBucketMatch[1].toLowerCase() === 'true';
+          const whereClause = updateBucketMatch[2];
+          const eqMatch = whereClause.match(/\bid\s*=\s*'([^']+)'/i);
+          if (eqMatch) {
+            const bucketId = eqMatch[1].toLowerCase();
+            storageBucketStateMap.set(bucketId, { id: bucketId, isPublic: isPub, file: relFile, line: stmt.startLine });
+          }
+          const inMatch = whereClause.match(/\bid\s+IN\s*\(([^)]+)\)/i);
+          if (inMatch) {
+            const items = inMatch[1].match(/'([^']+)'/g) || [];
+            for (const q of items) {
+              const bucketId = q.replace(/'/g, '').toLowerCase();
+              storageBucketStateMap.set(bucketId, { id: bucketId, isPublic: isPub, file: relFile, line: stmt.startLine });
+            }
+          }
+        }
+      }
+
+      // 12. PostgreSQL 42703 undefined_column regression scanner
       if (droppedColumns.size > 0 && !/DROP\s+COLUMN/i.test(sql)) {
         const sqlNoStrings = stripSqlSingleQuotedLiterals(sql);
         const viewMatch = sqlNoStrings.match(
@@ -816,8 +878,63 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
   }
 
   let dangerousPolicyCount = 0;
+  const PRIVATE_STORAGE_BUCKET_RE =
+    /^(?:artwork-files|final[_-]artworks|deliverables|support-attachments|exclusive-content|private|invoices|kyc|receipts|user-documents|confidential)$/i;
+
   for (const pol of activePolicies.values()) {
     if (pol.roles.length > 0 && pol.roles.every((r) => r === 'service_role')) continue;
+
+    // 6S. Storage.objects active policy checks (vacuous OR owner_id + inverted anon SELECT on private buckets)
+    if (pol.fullTable === 'storage.objects') {
+      if (pol.command === 'INSERT' || pol.command === 'UPDATE' || pol.command === 'ALL') {
+        const writeExpr = pol.withCheckExpr || pol.usingExpr || '';
+        const hasVacuousOwnerOr =
+          /\bOR\s+(?:\(\s*)?(?:storage\.objects\.)?owner(?:_id)?\s*=\s*(?:\(\s*SELECT\s+)?auth\.uid\s*\(\s*\)\s*(?:\)\s*)?(?:::\s*text)?/i.test(
+            writeExpr
+          );
+        if (hasVacuousOwnerOr) {
+          dangerousPolicyCount++;
+          findings.push({
+            id: `db-storage-vacuous-owner-id-policy-${pol.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+            category: 'database-security',
+            provider: 'supabase',
+            cwe: 'CWE-284',
+            level: 'critical',
+            title: `[Supabase Storage] Policy '${pol.name}' Memakai 'OR owner_id = auth.uid()' (Isolasi Folder Batal)`,
+            detail: `Policy ${pol.command} "${pol.name}" (${pol.file}:${pol.line}) menggabungkan cek folder dengan \`OR owner_id = auth.uid()::text\`. Supabase Storage mengisi \`NEW.owner_id = auth.uid()\` sebelum mengevaluasi \`WITH CHECK\`, sehingga user bisa mengunggah/memindah file ke folder korban mana pun.`,
+            file: pol.file,
+            line: pol.line,
+            remediation: `Hapus klausa \`OR owner_id = auth.uid()::text\` dan wajibkan kecocokan segmen path \`(storage.foldername(name))[1] = auth.uid()::text\` pada \`USING\` dan \`WITH CHECK\`.`,
+          });
+          hasCritical = true;
+          penalty += 35;
+        }
+      }
+
+      if ((pol.command === 'SELECT' || pol.command === 'ALL') && pol.roles.includes('anon')) {
+        const expr = pol.usingExpr || '';
+        const bucketMatch = expr.match(/\bbucket_id\s*=\s*'([^']+)'/i);
+        if (bucketMatch && PRIVATE_STORAGE_BUCKET_RE.test(bucketMatch[1]) && !hasOwnerOrAuthFilter(expr)) {
+          dangerousPolicyCount++;
+          findings.push({
+            id: `db-storage-private-bucket-anon-read-${bucketMatch[1]}-${pol.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+            category: 'database-security',
+            provider: 'supabase',
+            cwe: 'CWE-284',
+            level: 'critical',
+            title: `[Supabase Storage] Policy PERMISSIVE Memberi Akses SELECT Anon ke Bucket Privat '${bucketMatch[1]}'`,
+            detail: `Policy "${pol.name}" (${pol.file}:${pol.line}) untuk role \`anon\` pada \`storage.objects\` menggunakan \`USING (bucket_id = '${bucketMatch[1]}')\` yang justru MEMBERI izin baca publik (bukan menolak).`,
+            file: pol.file,
+            line: pol.line,
+            remediation: `Jalankan \`DROP POLICY IF EXISTS "${pol.name}" ON storage.objects;\` dan pastikan bucket '${bucketMatch[1]}' disetel \`public = false\`.`,
+          });
+          hasCritical = true;
+          penalty += 35;
+        }
+      }
+      continue;
+    }
+
     if (pol.fullTable.startsWith('storage.')) continue;
 
     const usingAlwaysTrue = isAlwaysTrueExpr(pol.usingExpr);
@@ -904,6 +1021,27 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         hasCritical = true;
         penalty += 30;
       }
+    }
+  }
+
+  let publicPrivateBucketCount = 0;
+  for (const b of storageBucketStateMap.values()) {
+    if (b.isPublic && PRIVATE_STORAGE_BUCKET_RE.test(b.id)) {
+      publicPrivateBucketCount++;
+      findings.push({
+        id: `db-storage-private-bucket-public-flag-${b.id}`,
+        category: 'database-security',
+        provider: 'supabase',
+        cwe: 'CWE-200',
+        level: 'critical',
+        title: `[Supabase Storage] Bucket Privat '${b.id}' Masih Berstatus public = true`,
+        detail: `Status kronologis terakhir bucket '${b.id}' (${b.file}:${b.line}) adalah \`public = true\`. Endpoint \`/storage/v1/object/public/${b.id}/...\` mem-bypass seluruh policy SELECT RLS \`storage.objects\` sehingga file privat/berbayar dapat diunduh tanpa autentikasi.`,
+        file: b.file,
+        line: b.line,
+        remediation: `Jalankan \`UPDATE storage.buckets SET public = false WHERE id = '${b.id}';\` dan sajikan file lewat signed URL terotorisasi.`,
+      });
+      hasCritical = true;
+      penalty += 35;
     }
   }
 
@@ -1153,6 +1291,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     rlsDisabledCount === 0 &&
     rlsMissingCount === 0 &&
     dangerousPolicyCount === 0 &&
+    publicPrivateBucketCount === 0 &&
     unrevokedRpcCount === 0 &&
     authMetaBypassMap.size === 0 &&
     negativePriceMintMap.size === 0 &&

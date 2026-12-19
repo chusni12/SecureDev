@@ -330,7 +330,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '2.5.1');
+  assert.equal(ver.stdout.trim(), '2.6.0');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);
@@ -857,7 +857,13 @@ test('v2.5.0 rules detect Cloudflare R2 unfiltered proxy & missing nosniff/CSP, 
           if (parsed.protocol !== 'https:' || !ALLOWED_HOSTS.has(parsed.hostname)) {
             return new Response('Forbidden', { status: 403 });
           }
-          const upstream = await fetch(parsed.toString(), { signal: AbortSignal.timeout(5000) });
+          const upstream = await fetch(parsed.toString(), { signal: AbortSignal.timeout(5000), redirect: 'manual' });
+          const location = upstream.headers.get('location');
+          if (upstream.status >= 300 && upstream.status < 400) {
+            if (!location || !ALLOWED_HOSTS.has(new URL(location, parsed).hostname)) {
+              return new Response('Bad Gateway', { status: 502 });
+            }
+          }
           return new Response(upstream.body);
         }
       `,

@@ -772,6 +772,106 @@ export async function auditApiSecrets(
           }
         }
       }
+
+      // 4P. Supabase auth.getClaims() checking truthiness of claims without verifying claims.sub or authenticated role (anon JWT bypass)
+      const getClaimsMatch = /\.auth\.getClaims\s*\(/g.exec(content);
+      if (getClaimsMatch) {
+        const after = content.slice(getClaimsMatch.index, getClaimsMatch.index + 320);
+        const checksClaimsObjectOnly = /!\s*[a-zA-Z0-9_?.]+\.claims\b(?!\s*\??\.\s*sub\b)/.test(after);
+        const verifiesSubOrRole = /claims\??\.sub\b|claims\??\.role\s*===?\s*['"]authenticated['"]/.test(after);
+        if (checksClaimsObjectOnly && !verifiesSubOrRole) {
+          const line = getLineNumber(content, getClaimsMatch.index);
+          pushUniqueFinding({
+            id: `auth-getclaims-anon-bypass-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'supabase',
+            cwe: 'CWE-287',
+            level: 'critical',
+            title: '[Supabase] Bypass Autentikasi Anon JWT pada auth.getClaims() Tanpa Cek claims.sub',
+            detail: `${relFile}:${line} memanggil \`auth.getClaims()\` dan hanya memeriksa keberadaan objek \`claims\` tanpa memvalidasi \`claims.sub\` atau \`claims.role === 'authenticated'\`. Token publik \`SUPABASE_ANON_KEY\` adalah JWT valid sehingga lolos autentikasi tanpa login.`,
+            file: relFile,
+            line,
+            remediation: 'Gunakan `await supabase.auth.getUser(token)` atau pastikan `claims.role === "authenticated"` dan `Boolean(claims.sub)`.',
+          });
+          markCritical(60);
+        }
+      }
+
+      // 4Q. Fail-open auth block wrapped inside `if (supabaseUrl && serviceRoleKey)` with no else / early guard
+      if (isServerHandlerFile) {
+        const envWrapMatch =
+          /\bif\s*\(\s*supabaseUrl\s*&&\s*(?:supabaseServiceKey|serviceRoleKey|serviceKey)\s*\)\s*\{([\s\S]{0,1200}?)\n\s*\}(?!\s*else\b)/.exec(
+            content
+          );
+        if (
+          envWrapMatch &&
+          /(?:auth\.getUser|Unauthorized|isAllowed|isAuthorized)/i.test(envWrapMatch[1]) &&
+          !/if\s*\(\s*!\s*supabaseUrl\s*\|\|\s*!\s*(?:supabaseServiceKey|serviceRoleKey|serviceKey)/.test(
+            content.slice(0, envWrapMatch.index)
+          )
+        ) {
+          const line = getLineNumber(content, envWrapMatch.index);
+          pushUniqueFinding({
+            id: `auth-fail-open-env-wrap-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'web-sast',
+            cwe: 'CWE-287',
+            level: 'critical',
+            title: 'Autentikasi Fail-Open: Blok Verifikasi Auth Terlewati Saat Env Supabase Kosong',
+            detail: `${relFile}:${line} membungkus seluruh verifikasi autentikasi di dalam \`if (supabaseUrl && serviceRoleKey) { ... }\` tanpa cabang \`else\` maupun guard fail-closed sebelumnya, sehingga endpoint terbuka tanpa auth bila env tidak diset.`,
+            file: relFile,
+            line,
+            remediation: 'Tambahkan guard fail-closed di awal handler: `if (!supabaseUrl || !serviceRoleKey) return new Response("Server configuration error", { status: 500 });`.',
+          });
+          markCritical(60);
+        }
+
+        // 4R. Outbound URL preview/proxy with SSRF host check but default redirect following (3xx SSRF bypass)
+        if (
+          /(?:isBlockedHost|ALLOWED_FETCH_DOMAINS|ALLOWED_HOSTS)\b/.test(content) &&
+          /\bfetch\s*\(/.test(content) &&
+          !/redirect\s*:\s*['"](?:manual|error)['"]/.test(content) &&
+          !relFile.toLowerCase().includes('ogcoverhelper')
+        ) {
+          const fetchIdx = content.search(/\bfetch\s*\(/);
+          const line = getLineNumber(content, fetchIdx);
+          pushUniqueFinding({
+            id: `web-ssrf-redirect-follow-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'web-sast',
+            cwe: 'CWE-918',
+            level: 'warning',
+            title: 'Potensi Bypass SSRF via HTTP 3xx Redirect pada fetch() Server-Side',
+            detail: `${relFile}:${line} menerapkan validasi host SSRF sebelum \`fetch()\`, tetapi tidak menyetel \`redirect: "manual"\` atau \`redirect: "error"\`. Redirect 302 dari domain yang diizinkan dapat mengarahkan request ke \`169.254.169.254\` atau \`127.0.0.1\`.`,
+            file: relFile,
+            line,
+            remediation: 'Setel `redirect: "error"` atau `redirect: "manual"` dan validasi ulang setiap header `Location` terhadap allowlist host & blokir IP privat.',
+          });
+          markWarning(15);
+        }
+      }
+
+      // 4S. Hardcoded admin unlock code / default admin password fallback (JS/TS/Python)
+      const hardcodedAdminBackdoor =
+        /(?:(?:const|let|var)\s+(?:adminCode|adminSecret|adminPassword|backdoorCode|masterCode|superAdminPassword)\s*=\s*['"](?!changeme|placeholder|example|your[-_])[^'"\s]{4,}['"]|(?:ADMIN_PASSWORD|ADMIN_PASS|ADMIN_SECRET|GATEWAY_ADMIN_PASSWORD)[\s\S]{0,45}?(?:\|\||\?\?|,\s*)\s*['"](?!changeme|placeholder|example|your[-_])[^'"\s]{4,}['"])/.exec(
+          content
+        );
+      if (hardcodedAdminBackdoor) {
+        const line = getLineNumber(content, hardcodedAdminBackdoor.index);
+        pushUniqueFinding({
+          id: `auth-hardcoded-admin-backdoor-${path.basename(relFile)}-${line}`,
+          category: 'api-secrets',
+          provider: 'web-sast',
+          cwe: 'CWE-798',
+          level: 'critical',
+          title: 'Kode / Password Admin Hardcoded atau Default Fallback Terdeteksi',
+          detail: `${relFile}:${line} menanamkan kode akses/password admin statis atau nilai fallback default langsung di source code.`,
+          file: relFile,
+          line,
+          remediation: 'Hapus kode/password admin hardcoded dan wajibkan autentikasi berbasis role DB atau environment secret fail-closed tanpa fallback default.',
+        });
+        markCritical(65);
+      }
     }
   }
 
@@ -785,9 +885,11 @@ export async function auditApiSecrets(
       try {
         const fnDirs = fs.readdirSync(supabaseFunctionsDir, { withFileTypes: true });
         for (const entry of fnDirs) {
-          if (!entry.isDirectory() || !/-webhook$/i.test(entry.name)) continue;
-          if (!fs.existsSync(path.join(supabaseFunctionsDir, entry.name, 'index.ts'))) continue;
-          if (!disabledJwtSet.has(entry.name)) {
+          if (!entry.isDirectory() || entry.name.startsWith('_')) continue;
+          const fnEntryPath = path.join(supabaseFunctionsDir, entry.name, 'index.ts');
+          if (!fs.existsSync(fnEntryPath)) continue;
+
+          if (/-webhook$/i.test(entry.name) && !disabledJwtSet.has(entry.name)) {
             pushUniqueFinding({
               id: `edge-webhook-missing-verify-jwt-false-${entry.name}`,
               category: 'api-secrets',
@@ -799,6 +901,32 @@ export async function auditApiSecrets(
               remediation: `Tambahkan \`[functions.${entry.name}]\` dengan \`verify_jwt = false\` di supabase/config.toml dan verifikasi HMAC signature di handler.`,
             });
             markWarning(15);
+            continue;
+          }
+
+          // Pure internal/cron/trigger Edge Functions authenticated via INTERNAL_API_KEY or x-webhook-secret
+          // (without user JWT auth.getUser) require `verify_jwt = false` so gateway doesn't reject non-JWT keys with 401.
+          if (!disabledJwtSet.has(entry.name)) {
+            const fnCode = readFileSafe(fnEntryPath);
+            if (fnCode) {
+              const usesNonJwtInternalSecret =
+                /(?:INTERNAL_API_KEY|x-webhook-secret|x-internal-key|verifyInternalAuth\s*\()/.test(fnCode);
+              const acceptsUserJwt = /\.auth\.getUser\s*\(/.test(fnCode);
+              if (usesNonJwtInternalSecret && !acceptsUserJwt) {
+                pushUniqueFinding({
+                  id: `edge-internal-key-verify-jwt-mismatch-${entry.name}`,
+                  category: 'api-secrets',
+                  provider: 'supabase',
+                  cwe: 'CWE-287',
+                  level: 'warning',
+                  title: `[Supabase] Edge Function Internal '${entry.name}' Belum Disetel verify_jwt = false`,
+                  detail: `${entry.name} memverifikasi caller via \`INTERNAL_API_KEY\` / \`x-webhook-secret\` (non-JWT), tetapi tidak memiliki \`verify_jwt = false\` di supabase/config.toml sehingga gateway Supabase akan menolak trigger/cron dengan 401 Invalid JWT.`,
+                  file: 'supabase/config.toml',
+                  remediation: `Tambahkan \`[functions.${entry.name}]\` dengan \`verify_jwt = false\` di supabase/config.toml dan pastikan autentikasi fail-closed constant-time tetap aktif di handler.`,
+                });
+                markWarning(10);
+              }
+            }
           }
         }
       } catch {
