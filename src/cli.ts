@@ -17,9 +17,13 @@ import { startSecurityServer } from './server.js';
 import { startMcpStdioServer } from './mcp.js';
 import { startInteractiveMenu } from './interactive.js';
 import { formatSarifReport } from './compliance.js';
+import {
+  buildBaselineFromReport,
+  reportExceedsSeverityThreshold,
+} from './suppression.js';
 import { generateCycloneDxSbom } from './scanners/supply-chain.js';
 import { verifyLiveTarget } from './verify.js';
-import type { SecurityPillarId } from './types.js';
+import type { RuleSeverity, SecurityPillarId } from './types.js';
 import { SCRDEV_VERSION, copyToClipboard, normalizePillarId, stripAnsi } from './utils.js';
 
 interface ParsedArgs {
@@ -118,6 +122,10 @@ Opsi 'scan':
   --skip-deps                   Lewati audit CVE dependensi
   --skip-git-fetch              Lewati git fetch origin
   --skip-git-history            Lewati pemindaian secret di riwayat commit Git
+  --ignore-file <file>          Path file .scrdevignore kustom (JSON/YAML dengan reason & expires)
+  --baseline <file.json>        Filter temuan agar hanya melaporkan temuan baru dibanding baseline
+  --save-baseline <file.json>   Simpan temuan saat ini sebagai file baseline JSON
+  --fail-on <severity>          Exit code 1 bila ada temuan >= ambang (low|medium|high|critical)
   --fail-on-critical            Exit code 1 jika terdapat temuan critical
   --strict                      Exit code 1 jika terdapat temuan critical atau warning
 `);
@@ -244,12 +252,27 @@ async function main(): Promise<void> {
     .map((p) => normalizePillarId(p))
     .filter((p): p is SecurityPillarId => p !== null);
 
+  const saveBaseline = typeof flags['save-baseline'] === 'string' ? flags['save-baseline'] : undefined;
+  const baselineFile = typeof flags.baseline === 'string' ? flags.baseline : undefined;
+  const ignoreFile = typeof flags['ignore-file'] === 'string' ? flags['ignore-file'] : undefined;
+
   const report = await runSecurityAudit(targetPath, {
     pillars: pillars.length > 0 ? pillars : undefined,
     skipDeps: flags['skip-deps'] === true,
     skipGitFetch: flags['skip-git-fetch'] === true,
     skipGitHistory: flags['skip-git-history'] === true,
+    ignoreFile,
+    // Do not filter against baseline if --save-baseline is generating a fresh snapshot
+    baselineFile: saveBaseline ? undefined : baselineFile,
   });
+
+  if (saveBaseline) {
+    const baseOut = path.resolve(saveBaseline);
+    fs.mkdirSync(path.dirname(baseOut), { recursive: true });
+    const baseData = buildBaselineFromReport(report);
+    fs.writeFileSync(baseOut, JSON.stringify(baseData, null, 2), 'utf-8');
+    console.error(`[ScrDev] Baseline (${baseData.entries.length} temuan) disimpan ke: ${baseOut}`);
+  }
 
   if (typeof flags.out === 'string') {
     const outPath = path.resolve(flags.out);
@@ -321,6 +344,16 @@ async function main(): Promise<void> {
   }
   if (flags['fail-on-critical'] === true && report.overallStatus === 'failed') {
     process.exit(1);
+  }
+  if (typeof flags['fail-on'] === 'string') {
+    const thr = flags['fail-on'].trim().toLowerCase() as RuleSeverity;
+    if (!['low', 'medium', 'high', 'critical'].includes(thr)) {
+      console.error(`[ScrDev Error] Ambang --fail-on tidak valid: ${flags['fail-on']} (gunakan low|medium|high|critical)`);
+      process.exit(1);
+    }
+    if (reportExceedsSeverityThreshold(report, thr)) {
+      process.exit(1);
+    }
   }
 }
 

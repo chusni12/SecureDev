@@ -16,6 +16,7 @@ import {
   resolveEffectiveProjectRoot,
 } from './utils.js';
 import { applyComplianceMapping } from './compliance.js';
+import { applySuppressionsAndBaseline } from './suppression.js';
 import { detectProjectStack } from './stack-detector.js';
 import { auditDatabaseSecurity } from './scanners/database/index.js';
 import { auditApiSecrets } from './scanners/api-secrets.js';
@@ -101,7 +102,7 @@ export async function runSecurityAudit(
 
   const canDeploy = criticals === 0 && overallStatus !== 'failed';
 
-  return applyComplianceMapping({
+  const complianceReport = applyComplianceMapping({
     tool: 'ScrDev',
     version: SCRDEV_VERSION,
     author: SCRDEV_AUTHOR,
@@ -121,5 +122,10 @@ export async function runSecurityAudit(
       criticals,
     },
     gitSync,
+  });
+
+  return applySuppressionsAndBaseline(complianceReport, {
+    ignoreFile: options.ignoreFile,
+    baselineFile: options.baselineFile,
   });
 }

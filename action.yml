@@ -1,0 +1,100 @@
+# Copyright 2026 chusni12 — https://github.com/chusni12/SecureDev
+# SPDX-License-Identifier: Apache-2.0
+name: 'ScrDev Security Audit'
+description: 'Multi-stack security & AppSec scanner (Supabase, Cloudflare, Firebase, SQL/ORM, AST taint, secrets, CVE, SARIF & baseline gating)'
+author: 'chusni12'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Target directory to scan'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Minimum severity threshold to fail workflow (low | medium | high | critical)'
+    required: false
+    default: 'high'
+  sarif-file:
+    description: 'Path to write SARIF v2.1.0 output'
+    required: false
+    default: 'scrdev.sarif'
+  baseline:
+    description: 'Optional baseline JSON file path to report only new findings'
+    required: false
+    default: ''
+  skip-deps:
+    description: 'Skip package manager CVE audit (true/false)'
+    required: false
+    default: 'false'
+  comment-pr:
+    description: 'Post a PR summary comment when running on pull_request (requires pull-requests: write)'
+    required: false
+    default: 'false'
+
+outputs:
+  score:
+    description: 'Overall ScrDev security score (0-100)'
+    value: ${{ steps.scan.outputs.score }}
+  status:
+    description: 'Overall status (passed | warning | failed)'
+    value: ${{ steps.scan.outputs.status }}
+  sarif-file:
+    description: 'Generated SARIF file path'
+    value: ${{ steps.scan.outputs.sarif_file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Build ScrDev Scanner
+      shell: bash
+      run: |
+        npm --prefix "${{ github.action_path }}" ci
+        npm --prefix "${{ github.action_path }}" run build
+
+    - name: Run ScrDev Scan
+      id: scan
+      shell: bash
+      run: |
+        ARGS=(scan "${{ inputs.path }}" --sarif "${{ inputs.sarif-file }}" --out "scrdev-report.json" --skip-git-fetch)
+        if [ -n "${{ inputs.baseline }}" ]; then
+          ARGS+=(--baseline "${{ inputs.baseline }}")
+        fi
+        if [ "${{ inputs.skip-deps }}" = "true" ]; then
+          ARGS+=(--skip-deps)
+        fi
+        if [ -n "${{ inputs.fail-on }}" ]; then
+          ARGS+=(--fail-on "${{ inputs.fail-on }}")
+        fi
+        set +e
+        node "${{ github.action_path }}/bin/scrdev.js" "${ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+
+        SCORE=$(node -e "const r=JSON.parse(require('fs').readFileSync('scrdev-report.json','utf8')); console.log(r.overallScore);")
+        STATUS=$(node -e "const r=JSON.parse(require('fs').readFileSync('scrdev-report.json','utf8')); console.log(r.overallStatus);")
+        CRIT=$(node -e "const r=JSON.parse(require('fs').readFileSync('scrdev-report.json','utf8')); console.log(r.summary.criticals);")
+        WARN=$(node -e "const r=JSON.parse(require('fs').readFileSync('scrdev-report.json','utf8')); console.log(r.summary.warnings);")
+
+        echo "score=$SCORE" >> "$GITHUB_OUTPUT"
+        echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+        echo "sarif_file=${{ inputs.sarif-file }}" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## ScrDev Security Audit Report"
+          echo "- **Status:** \`$STATUS\` | **Score:** **$SCORE/100**"
+          echo "- **Critical:** $CRIT | **Warning:** $WARN"
+          echo "- **Fail Threshold:** \`${{ inputs.fail-on }}\`"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "${{ inputs.comment-pr }}" = "true" ] && [ "${{ github.event_name }}" = "pull_request" ] && command -v gh >/dev/null 2>&1; then
+          gh pr comment "${{ github.event.pull_request.number }}" --body "### ScrDev Security Scan%0A- **Status:** \`$STATUS\` (**$SCORE/100**)%0A- **Critical:** $CRIT | **Warning:** $WARN" || true
+        fi
+
+        exit "$EXIT_CODE"

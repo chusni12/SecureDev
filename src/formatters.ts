@@ -56,6 +56,11 @@ export function formatTerminalReport(report: SecurityAuditReport): string {
   lines.push(
     `Checks      : ${report.summary.totalChecks} total (${ANSI.green}${report.summary.passedChecks} info/passed${ANSI.reset}, ${ANSI.yellow}${report.summary.warnings} warnings${ANSI.reset}, ${ANSI.red}${report.summary.criticals} criticals${ANSI.reset})`
   );
+  if ((report.suppressedCount || 0) > 0 || (report.baselinedCount || 0) > 0) {
+    lines.push(
+      `Filtered    : suppressed=${report.suppressedCount || 0}, baselined=${report.baselinedCount || 0}${report.expiredSuppressions ? ` (${ANSI.yellow}expired=${report.expiredSuppressions}${ANSI.reset})` : ''}`
+    );
+  }
 
   if (report.gitSync && report.gitSync.isGit) {
     lines.push(

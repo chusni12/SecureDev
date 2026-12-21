@@ -5,6 +5,7 @@ export * from './stack-detector.js';
 export * from './scanner.js';
 export * from './formatters.js';
 export * from './compliance.js';
+export * from './suppression.js';
 export * from './verify.js';
 export * from './scanners/ast-taint.js';
 export * from './scanners/endpoint-matrix.js';

@@ -145,6 +145,27 @@ export interface SecurityFinding {
   compliance?: string[];
 }
 
+export interface SuppressionEntry {
+  ruleId: string;
+  path?: string;
+  reason?: string;
+  expires?: string;
+}
+
+export interface BaselineEntry {
+  fingerprint: string;
+  ruleId: string;
+  file?: string;
+  title: string;
+}
+
+export interface BaselineFile {
+  version: 1;
+  tool: 'ScrDev';
+  generatedAt: string;
+  entries: BaselineEntry[];
+}
+
 export interface ComplianceControlSummary {
   framework: string;
   failedFindings: number;
@@ -202,6 +223,9 @@ export interface SecurityAuditReport {
   canDeploy: boolean;
   pillars: SecurityPillarResult[];
   summary: SecurityAuditSummary;
+  suppressedCount?: number;
+  expiredSuppressions?: number;
+  baselinedCount?: number;
   complianceSummary?: ComplianceControlSummary[];
   gitSync?: SecurityGitSyncInfo;
 }
@@ -211,6 +235,8 @@ export interface SecurityScanOptions {
   skipDeps?: boolean;
   skipGitFetch?: boolean;
   skipGitHistory?: boolean;
+  ignoreFile?: string;
+  baselineFile?: string;
 }
 
 export interface LiveVerifyCheckResult {
