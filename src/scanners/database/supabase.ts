@@ -67,7 +67,8 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
       detail: 'Proyek terdeteksi memakai Supabase, tetapi direktori supabase/migrations tidak memuat berkas SQL untuk diaudit RLS-nya.',
       remediation: 'Sinkronkan skema dengan `supabase db pull` dan simpan migrasi di `supabase/migrations/` agar RLS terverifikasi.',
     });
-    return { provider: 'supabase', findings, penalty: 15, hasCritical: false, hasWarning: true };
+    hasWarning = true;
+    penalty += 15;
   }
 
   interface TableRlsState {
@@ -1287,7 +1288,88 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
     }
   }
 
+  // Audit Edge Functions (atomic multi-step mutations & signing secret env name consistency)
+  const fnRoot = path.join(targetDir, 'supabase', 'functions');
+  if (fs.existsSync(fnRoot)) {
+    const fnFiles = walkFiles(fnRoot, new Set(['.ts', '.js']), DEFAULT_EXCLUDE_DIRS, false).filter(
+      (f) => path.basename(f) === 'index.ts' || path.basename(f) === 'index.js'
+    );
+    const signingSecretsByStem = new Map<string, Map<string, Set<string>>>();
+
+    for (const fnPath of fnFiles) {
+      const fnContent = readFileSafe(fnPath);
+      if (!fnContent) continue;
+      const relFn = path.relative(targetDir, fnPath);
+      const fnDirName = path.basename(path.dirname(fnPath));
+
+      // Rule S1: Sequential multi-step claim/consume .update() + downstream .insert() without rollback or atomic RPC
+      if (/(?:order|checkout|claim|redeem|coupon|voucher|payment|wallet|kuas)/i.test(fnDirName + '\n' + fnContent.slice(0, 600))) {
+        const updateMatches = [
+          ...fnContent.matchAll(/\.from\s*\(\s*['"][a-z0-9_]+['"]\s*\)[\s\S]{0,200}?\.update\s*\(/gi),
+        ];
+        const insertMatches = [
+          ...fnContent.matchAll(/\.from\s*\(\s*['"](?:orders|transactions|kuas_transactions|withdrawals)['"]\s*\)[\s\S]{0,200}?\.insert\s*\(/gi),
+        ];
+        const hasRollbackOrAtomicRpc =
+          /(?:rollback|compensat|restoreClaim|revert|await\s+\w+\.rpc\s*\()/i.test(fnContent);
+        if (updateMatches.length >= 2 && insertMatches.length >= 1 && !hasRollbackOrAtomicRpc) {
+          const line = getLineNumber(fnContent, insertMatches[0].index ?? 0);
+          findings.push({
+            id: `edge-non-atomic-multi-mutation-${fnDirName}-${line}`,
+            category: 'database-security',
+            provider: 'supabase',
+            cwe: 'CWE-362',
+            level: 'warning',
+            title: `[Supabase] Mutasi Berantai Non-Atomik Tanpa Rollback pada Edge Function '${fnDirName}'`,
+            detail: `${relFn}:${line} menjalankan ${updateMatches.length} mutasi .update() sebelum .insert() order/transaksi tanpa helper rollback kompensasi maupun RPC transaksi tunggal. Kegagalan di tengah dapat membakar kupon/item user tanpa order tercipta.`,
+            file: relFn,
+            line,
+            remediation: 'Bungkus seluruh klaim + pembuatan order dalam 1 PostgreSQL RPC atomik (`BEGIN ... COMMIT`), atau tambahkan rollback kompensasi bila `.insert()` gagal.',
+          });
+          hasWarning = true;
+          penalty += 15;
+        }
+      }
+
+      // Rule S2: Collect HMAC / Webhook / Guest signing secret names to detect cross-function env mismatches
+      const envSecretRegex = /Deno\.env\.get\s*\(\s*['"]([A-Z0-9_]*(?:HMAC|SIGNING|GUEST|WEBHOOK)[A-Z0-9_]*_SECRET)['"]\s*\)/g;
+      let sm: RegExpExecArray | null;
+      while ((sm = envSecretRegex.exec(fnContent)) !== null) {
+        const varName = sm[1];
+        const normalizedStem = varName.replace(/(?:_(?:PAYMENT|AUTH|TOKEN|SIGNING|HMAC))+(?=_SECRET$)/g, '');
+        if (!signingSecretsByStem.has(normalizedStem)) {
+          signingSecretsByStem.set(normalizedStem, new Map());
+        }
+        const variants = signingSecretsByStem.get(normalizedStem)!;
+        if (!variants.has(varName)) variants.set(varName, new Set());
+        variants.get(varName)!.add(relFn);
+      }
+    }
+
+    for (const [stem, variants] of signingSecretsByStem.entries()) {
+      if (variants.size > 1) {
+        const summary = [...variants.entries()]
+          .map(([name, files]) => `${name} (${[...files].join(', ')})`)
+          .join(' vs ');
+        findings.push({
+          id: `edge-signing-secret-env-desync-${stem.toLowerCase()}`,
+          category: 'database-security',
+          provider: 'supabase',
+          cwe: 'CWE-345',
+          level: 'warning',
+          title: `[Supabase] Nama Env Secret Signing Tidak Konsisten Antar Edge Function (${stem})`,
+          detail: `Ditemukan variasi nama environment secret yang merujuk alur sama: ${summary}. Penandatangan dan verifikator bisa memakai secret berbeda (atau salah satunya kosong/fail).`,
+          file: [...variants.values()][0] ? [...[...variants.values()][0]][0] : undefined,
+          remediation: 'Samakan tepat 1 nama environment secret (misal `GUEST_PAYMENT_HMAC_SECRET`) di seluruh Edge Function pembuat dan verifikator token.',
+        });
+        hasWarning = true;
+        penalty += 15;
+      }
+    }
+  }
+
   if (
+    sqlFiles.length > 0 &&
     rlsDisabledCount === 0 &&
     rlsMissingCount === 0 &&
     dangerousPolicyCount === 0 &&

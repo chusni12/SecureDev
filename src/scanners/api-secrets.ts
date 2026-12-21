@@ -872,6 +872,53 @@ export async function auditApiSecrets(
         });
         markCritical(65);
       }
+
+      // 4T. Storage key authorization using loose substring `.includes(userId)` (spoofable via path segment)
+      if (isServerHandlerFile && /(?:sign-read|get-signed-url|getSignedUrl|S3Client|\bR2\b|BUCKET|storage)/i.test(relFile + '\n' + content)) {
+        const includesUserRegex =
+          /\b(?:lowerKey|key|storageKey|objectKey|fileKey)\s*\.\s*includes\s*\(\s*(?:user\.id|callingUser\.id|authUser\.id|row\.user_id|userId)\b/g;
+        const looseInc = includesUserRegex.exec(content);
+        if (looseInc) {
+          const line = getLineNumber(content, looseInc.index);
+          pushUniqueFinding({
+            id: `storage-key-substring-ownership-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'web-sast',
+            cwe: 'CWE-284',
+            level: 'warning',
+            title: '[Storage ACL] Validasi Key Storage Memakai Substring .includes() (Risiko Key Spoofing)',
+            detail: `${relFile}:${line} memvalidasi kepemilikan object storage dengan \`key.includes(...)\` alih-alih jangkar prefix (\`startsWith(\`\${userId}/\`) \`). Penyerang dapat menyisipkan ID user lain di dalam nama file atau folder miliknya.`,
+            file: relFile,
+            line,
+            remediation: 'Gunakan pencocokan prefix berjangkar `startsWith(`${userId}/`)` atau batas segmen eksplisit sesuai struktur folder upload resmi.',
+          });
+          markWarning(15);
+        }
+      }
+
+      // 4U. Serverless / Edge Function returning `{ error: ... }` with HTTP `status: 200` (masks auth/validation failures)
+      if (isServerHandlerFile) {
+        const http200ErrorMatch =
+          /\bnew\s+Response\s*\(\s*JSON\.stringify\s*\(\s*\{[^}]{0,160}\berror\s*:[^}]{0,160}\}\s*\)\s*,\s*\{[^}]{0,160}\bstatus\s*:\s*200\b/.exec(
+            content
+          );
+        if (http200ErrorMatch) {
+          const line = getLineNumber(content, http200ErrorMatch.index);
+          pushUniqueFinding({
+            id: `api-http-200-error-masking-${path.basename(relFile)}-${line}`,
+            category: 'api-secrets',
+            provider: 'web-sast',
+            cwe: 'CWE-390',
+            level: 'warning',
+            title: 'Endpoint Mengembalikan Payload { error } dengan Status HTTP 200 OK',
+            detail: `${relFile}:${line} mengembalikan respons error API dengan \`status: 200\`, sehingga client dan sistem monitoring menganggap permintaan gagal sebagai sukses.`,
+            file: relFile,
+            line,
+            remediation: 'Kembalikan status HTTP yang semantik sesuai kegagalan (`400`, `401`, `403`, `422`, atau `500`), bukan `200`.',
+          });
+          markWarning(10);
+        }
+      }
     }
   }
 

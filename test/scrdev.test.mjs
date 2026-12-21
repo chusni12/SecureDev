@@ -921,6 +921,87 @@ test('v2.5.1 ignores safe dynamic IN (${placeholders}) while still catching real
   }
 });
 
+test('v2.6.1 detects SSR worker missing security headers, R2 prefix desync, .includes(user.id), HTTP 200 error, non-atomic mutation, and secret env desync', async () => {
+  const dir = createTempProject({
+    'package.json': JSON.stringify({ dependencies: { '@supabase/supabase-js': '^2.90.0' }, devDependencies: { wrangler: '^4.0.0' } }),
+    'supabase/migrations/001_init.sql': `
+      CREATE TABLE public.orders (id text primary key, user_id uuid);
+      ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+      CREATE POLICY "owner_select" ON public.orders FOR SELECT TO authenticated USING (auth.uid() = user_id);
+    `,
+    'wrangler.jsonc': JSON.stringify({
+      name: 'ssr-app',
+      main: '.output/server/index.mjs',
+      routes: [{ pattern: 'example.com/*', zone_name: 'example.com' }],
+      assets: { directory: '.output/public', binding: 'ASSETS' },
+    }),
+    'vercel.json': JSON.stringify({
+      headers: [{ source: '/(.*)', headers: [{ key: 'X-Content-Type-Options', value: 'nosniff' }] }],
+    }),
+    'src/server.ts': 'export default { async fetch() { return new Response("ok"); } };\n',
+    'cloudflare-worker/cdn-proxy.js': `
+      const PRIVATE_R2_PREFIXES = ['deliverables/'];
+      function isPrivateR2Key(k) { return PRIVATE_R2_PREFIXES.some((p) => k.startsWith(p)); }
+      export default {
+        async fetch(req, env) {
+          const url = new URL(req.url);
+          const key = decodeURIComponent(url.pathname.slice(1));
+          if (key.includes('..') || isPrivateR2Key(key)) return new Response('Forbidden', { status: 403 });
+          const obj = await env.BUCKET.get(key);
+          return new Response(obj.body, { headers: { 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" } });
+        }
+      };
+    `,
+    'src/lib/cdn.ts': `
+      export function isProtectedR2Key(url: string) {
+        return url.startsWith('deliverables/') || url.startsWith('order-discussions/');
+      }
+      export async function signRead(supabase: any, key: string) {
+        const { data, error } = await supabase.functions.invoke('r2-storage', { body: { action: 'sign-read', key } });
+        if (error) return 'https://pub-1234567890abcdef.r2.dev/' + key;
+        return data.url;
+      }
+    `,
+    'supabase/functions/r2-storage/index.ts': `
+      import { createClient } from 'npm:@supabase/supabase-js@2';
+      Deno.serve(async (req) => {
+        const key = 'x';
+        const user = { id: 'u1' };
+        if (key.includes(user.id)) return new Response('ok');
+        return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 200 });
+      });
+    `,
+    'supabase/functions/create-order/index.ts': `
+      const SECRET = Deno.env.get('GUEST_PAYMENT_HMAC_SECRET');
+      export async function run(supabase: any) {
+        await supabase.from('user_items').update({ status: 'used' }).eq('id', '1');
+        await supabase.from('event_coupon_pool').update({ status: 'claimed' }).eq('id', '2');
+        await supabase.from('orders').insert({ id: 'o1' });
+        return SECRET;
+      }
+    `,
+    'supabase/functions/check-order/index.ts': `
+      const SECRET = Deno.env.get('GUEST_SECRET');
+      export function readSecret() { return SECRET; }
+    `,
+  });
+
+  try {
+    const report = await runSecurityAudit(dir, { skipDeps: true, skipGitFetch: true });
+    assert.equal(report.overallStatus, 'failed');
+    const ids = report.pillars.flatMap((p) => p.findings).map((f) => f.id);
+    assert.ok(ids.includes('cf-worker-ssr-missing-security-headers'), `missing SSR headers in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('cf-r2-cdn-private-prefix-desync-')), `missing prefix desync in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('cf-r2-sign-read-public-fallback-')), `missing sign-read fallback in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('storage-key-substring-ownership-')), `missing substring ownership in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('api-http-200-error-masking-')), `missing HTTP 200 error in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('edge-non-atomic-multi-mutation-')), `missing non-atomic mutation in ${ids.join(', ')}`);
+    assert.ok(ids.some((id) => id.startsWith('edge-signing-secret-env-desync-')), `missing secret desync in ${ids.join(', ')}`);
+  } finally {
+    cleanup(dir);
+  }
+});
+
 test('Self-scan on SecureDev codebase itself passes cleanly without false positives', async () => {
   const rootDir = path.resolve(import.meta.dirname, '..');
   const report = await runSecurityAudit(rootDir, { skipDeps: true, skipGitFetch: true });
