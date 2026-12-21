@@ -1,0 +1,1 @@
+export const p = { Bucket: 'b', ACL: 'public-read-write' };

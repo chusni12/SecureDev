@@ -1,0 +1,1 @@
+export const q = (U, req) => U.findOne(req.body);

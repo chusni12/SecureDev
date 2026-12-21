@@ -1,0 +1,1 @@
+export function isProtectedR2Key(u: string) { return u.startsWith('deliverables/') || u.startsWith('order-discussions/'); }

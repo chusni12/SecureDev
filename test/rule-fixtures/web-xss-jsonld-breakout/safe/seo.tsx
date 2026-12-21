@@ -1,0 +1,1 @@
+export const Seo = ({ d }: any) => <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(d).replace(/</g, '\\u003c') }} />;

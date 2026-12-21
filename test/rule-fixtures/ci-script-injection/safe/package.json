@@ -1,0 +1,9 @@
+{
+  "name": "node-fx",
+  "dependencies": {
+    "express": "^4.21.0"
+  },
+  "scripts": {
+    "build": "echo ok"
+  }
+}

@@ -1,0 +1,1 @@
+CREATE TABLE public.notes (id uuid primary key, user_id uuid);

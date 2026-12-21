@@ -1,0 +1,1 @@
+export function read(jwt, tok) { return jwt.decode(tok); }

@@ -1,0 +1,1 @@
+export async function getObj(req, env) { const url = new URL(req.url); return env.BUCKET.get(url.pathname); }

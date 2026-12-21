@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './utils.js';
+export * from './rule-registry.js';
 export * from './stack-detector.js';
 export * from './scanner.js';
 export * from './formatters.js';

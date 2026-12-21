@@ -1,0 +1,5 @@
+CREATE TABLE public.items (id uuid primary key, user_id uuid);
+ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "owner_read" ON public.items FOR SELECT TO authenticated USING (auth.uid() = user_id);
+CREATE FUNCTION public.spend_kuas(p_user uuid, p_amt int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$ DECLARE v_bal int; BEGIN IF p_user IS DISTINCT FROM auth.uid() THEN RAISE EXCEPTION 'x'; END IF; IF p_amt IS NULL OR p_amt <= 0 THEN RAISE EXCEPTION 'y'; END IF; SELECT kuas_balance INTO v_bal FROM public.wallets WHERE user_id = p_user; IF v_bal < p_amt THEN RAISE EXCEPTION 'low'; END IF; UPDATE public.wallets SET kuas_balance = kuas_balance - p_amt WHERE user_id = p_user; END; $$;
+REVOKE ALL ON FUNCTION public.spend_kuas(uuid, int) FROM PUBLIC, anon;

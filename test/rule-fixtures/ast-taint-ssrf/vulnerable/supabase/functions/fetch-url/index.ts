@@ -1,0 +1,1 @@
+Deno.serve(async (req) => { const { target } = await req.json(); return fetch(target); });

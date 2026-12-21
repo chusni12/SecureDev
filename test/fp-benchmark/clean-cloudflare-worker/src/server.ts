@@ -1,0 +1,1 @@
+export default { async fetch() { return new Response('ok', { headers: { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'SAMEORIGIN' } }); } };

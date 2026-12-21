@@ -1,0 +1,3 @@
+name = "w"
+[vars]
+STRIPE_SECRET_KEY = "sk_live_hardcoded_demo_value_12345"

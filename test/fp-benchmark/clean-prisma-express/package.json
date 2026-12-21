@@ -1,0 +1,12 @@
+{
+  "name": "clean-prisma-express",
+  "dependencies": {
+    "@prisma/client": "^6.0.0",
+    "express": "^4.21.0",
+    "helmet": "^8.0.0",
+    "zod": "^3.24.0"
+  },
+  "scripts": {
+    "build": "echo ok"
+  }
+}

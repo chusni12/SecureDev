@@ -33,16 +33,21 @@
   "bin": {
     "scrdev": "./bin/scrdev.js"
   },
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "files": [
     "bin",
     "dist",
+    "LICENSE",
+    "NOTICE",
     "README.md",
     "AUDIT_PLAYBOOK.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test test/scrdev.test.mjs",
+    "test": "npm run build && node --test test/scrdev.test.mjs test/rule-fixtures.test.mjs",
     "scan": "node ./bin/scrdev.js scan",
     "detect": "node ./bin/scrdev.js detect",
     "serve": "node ./bin/scrdev.js serve",

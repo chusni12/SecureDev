@@ -1,0 +1,1 @@
+{"name":"app","main":".output/server/index.mjs","routes":[{"pattern":"a.com/*"}],"assets":{"directory":".output/public"}}

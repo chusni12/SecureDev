@@ -1,0 +1,4 @@
+name = "w"
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "b"

@@ -509,11 +509,14 @@ export async function auditApiSecrets(
         const xssRegex = /(?:dangerouslySetInnerHTML\s*=\s*\{\s*\{\s*__html\s*:\s*([\s\S]{1,220}?)\s*\}\s*\}|\bv-html\s*=\s*["']([^"']+)["'])/g;
         let xssMatch: RegExpExecArray | null;
         while ((xssMatch = xssRegex.exec(content)) !== null) {
-          const beforeTag = content.slice(Math.max(0, xssMatch.index - 40), xssMatch.index);
+          const beforeTag = content.slice(Math.max(0, xssMatch.index - 80), xssMatch.index);
           // Skip <style dangerouslySetInnerHTML={{ __html: ... }} /> (CSS keyframes / shadcn ChartStyle)
           if (/<style\b[^>]*$/i.test(beforeTag)) continue;
-
           const expr = (xssMatch[1] || xssMatch[2] || '').trim();
+          // Skip escaped JSON-LD <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(...).replace(/</g, ...) }} />
+          if (/<script\b[^>]*application\/ld\+json[^>]*$/i.test(beforeTag) && /JSON\.stringify[\s\S]*\.replace\s*\(\s*\/</i.test(expr)) {
+            continue;
+          }
           // Skip completely static single/double/template literals with zero ${...} interpolation
           const isStaticSingleOrDouble = /^(['"])(?:\\.|(?!\1)[\s\S])*\1$/.test(expr);
           const isStaticTemplate = /^`(?:\\.|[^`$]|\$(?!\{))*`$/.test(expr);

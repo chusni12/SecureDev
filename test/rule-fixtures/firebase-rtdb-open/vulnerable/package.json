@@ -1,0 +1,9 @@
+{
+  "name": "fb-fx",
+  "dependencies": {
+    "firebase": "^11.0.0"
+  },
+  "scripts": {
+    "build": "echo ok"
+  }
+}

@@ -1,0 +1,1 @@
+export async function q(env, uid) { return env.DB.prepare(`SELECT * FROM u WHERE id = ${uid}`).all(); }

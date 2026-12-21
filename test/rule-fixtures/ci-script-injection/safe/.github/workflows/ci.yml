@@ -1,0 +1,9 @@
+on: issues
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo "$TITLE"

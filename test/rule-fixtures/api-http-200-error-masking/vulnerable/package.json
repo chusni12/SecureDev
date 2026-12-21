@@ -1,0 +1,9 @@
+{
+  "name": "sb-fx",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.90.0"
+  },
+  "scripts": {
+    "build": "echo ok"
+  }
+}

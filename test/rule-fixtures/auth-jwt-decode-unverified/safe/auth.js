@@ -1,0 +1,1 @@
+export function read(jwt, tok, secret) { return jwt.verify(tok, secret); }

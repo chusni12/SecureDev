@@ -1,0 +1,1 @@
+const S = Deno.env.get('GUEST_PAYMENT_HMAC_SECRET');

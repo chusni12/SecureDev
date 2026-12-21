@@ -1,0 +1,10 @@
+{
+  "name": "mg-fx",
+  "dependencies": {
+    "mongoose": "^8.10.0",
+    "express": "^4.21.0"
+  },
+  "scripts": {
+    "build": "echo ok"
+  }
+}

@@ -1,0 +1,1 @@
+export default { async fetch(req, env) { const url = new URL(req.url); const obj = await env.BUCKET.get(url.pathname.slice(1)); return new Response(obj.body, { headers: { 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" } }); } };

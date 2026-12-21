@@ -1,0 +1,1 @@
+{"name":"clean-cf","main":"src/server.ts","routes":[{"pattern":"example.com/*"}],"assets":{"directory":"public"},"r2_buckets":[{"binding":"BUCKET","bucket_name":"b"}]}

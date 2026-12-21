@@ -1,0 +1,1 @@
+export const q = (prisma: any, id: string) => prisma.$queryRaw`SELECT * FROM u WHERE id = ${id}`;

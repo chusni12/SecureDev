@@ -1,0 +1,1 @@
+const S = Deno.env.get('GUEST_SECRET');

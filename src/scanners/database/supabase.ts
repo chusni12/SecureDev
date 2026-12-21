@@ -616,7 +616,7 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
         // 8F. Cross-user BOLA/IDOR: SECURITY DEFINER payment/wallet/private-account RPC taking p_user_id without auth.uid()/is_admin check
         const userParamMatch = rawParamList.match(/\b(p_user_id|target_user_id|_user_id)\b/i);
         const isSensitiveUserRpc =
-          /^(?:process|purchase|spend|deduct|withdraw|cancel|redeem|use|claim|update|delete)_|^get_[a-z0-9_]*(?:balance|voucher|wallet|private|payment|withdraw|kuas|points)/i.test(
+          /^(?:process|purchase|spend|deduct|debit|withdraw|cancel|redeem|use|claim|update|delete)_|^get_[a-z0-9_]*(?:balance|voucher|wallet|private|payment|withdraw|kuas|points)/i.test(
             normFn.table
           );
         if (isSecDefiner && !isTriggerFn && userParamMatch && isSensitiveUserRpc) {

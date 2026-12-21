@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 import {
   buildDeepAuditPromptPlan,
   clampBatchSize,
@@ -329,7 +332,7 @@ test('Universal Secrets & Web/Auth SAST catches NEXT_PUBLIC_ secret, JWT secret,
 });
 
 test('CLI detect/scan and MCP stdio server respond properly', () => {
-  const rootDir = path.resolve(import.meta.dirname, '..');
+  const rootDir = path.resolve(__dirname, '..');
   const cliPath = path.join(rootDir, 'bin', 'scrdev.js');
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
@@ -461,7 +464,7 @@ test('Deep-Audit Planner splits hotspots by batchSize (/5../50), tokenBudget (10
 });
 
 test('Interactive menu sanitizes pasted paths and executes guided flows', () => {
-  const rootDir = path.resolve(import.meta.dirname, '..');
+  const rootDir = path.resolve(__dirname, '..');
   const cliPath = path.join(rootDir, 'bin', 'scrdev.js');
 
   assert.equal(sanitizeInputPath(`"${rootDir}"`), rootDir);
@@ -1120,7 +1123,7 @@ test('v3.0.0 detects AST taint flows, Endpoint Matrix CWE-778 audit gap, CI/CD P
 });
 
 test('Self-scan on SecureDev codebase itself passes cleanly without false positives', async () => {
-  const rootDir = path.resolve(import.meta.dirname, '..');
+  const rootDir = path.resolve(__dirname, '..');
   const report = await runSecurityAudit(rootDir, { skipDeps: true, skipGitFetch: true });
   assert.equal(report.overallStatus, 'passed', JSON.stringify(report.pillars.flatMap((p) => p.findings), null, 2));
   assert.equal(report.overallScore, 100);

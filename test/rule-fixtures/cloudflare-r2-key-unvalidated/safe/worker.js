@@ -1,0 +1,1 @@
+export async function getObj(req, env, uid) { return env.BUCKET.get(`users/${uid}/avatar.png`); }

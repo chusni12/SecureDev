@@ -1,0 +1,5 @@
+on: issues
+jobs:
+  t:
+    steps:
+      - run: echo "${{ github.event.issue.title }}"

@@ -1,0 +1,1 @@
+export const safe = (next: string) => next.startsWith('/') && !next.startsWith('//');

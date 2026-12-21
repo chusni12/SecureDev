@@ -174,11 +174,17 @@ export function scanCiCdWorkflows(targetDir: string): SecurityFinding[] {
       });
     }
 
-    // 2. Shell command injection via ${{ github.event.* }} inside run:
-    const exprMatch = /\$\{\{\s*github\.event\.(?:issue|pull_request|comment|head_commit|discussion)\.[^}]+\}\}/.exec(
-      content
-    );
-    if (exprMatch) {
+    // 2. Shell command injection via ${{ github.event.* }} inside run: (skip safe env: bindings)
+    const runInjectMatch = content
+      .split(/\r?\n/)
+      .find((line) => /^\s*(?:-\s*)?run\s*:/.test(line) && /\$\{\{\s*github\.event\.(?:issue|pull_request|comment|head_commit|discussion)\.[^}]+\}\}/.test(line)) ||
+      (() => {
+        const blockMatch = /\brun\s*:\s*\|[\r\n]+([\s\S]*?)(?=\n\s*(?:-\s|[a-zA-Z0-9_-]+\s*:|$))/.exec(content);
+        if (!blockMatch) return undefined;
+        const inner = /\$\{\{\s*github\.event\.(?:issue|pull_request|comment|head_commit|discussion)\.[^}]+\}\}/.exec(blockMatch[1]);
+        return inner ? inner[0] : undefined;
+      })();
+    if (runInjectMatch) {
       findings.push({
         id: `ci-script-injection-${entry.name}`,
         category: 'build-integrity',
@@ -186,7 +192,7 @@ export function scanCiCdWorkflows(targetDir: string): SecurityFinding[] {
         cwe: 'CWE-78',
         level: 'critical',
         title: `[CI/CD] Potensi GitHub Actions Script Injection di '${entry.name}'`,
-        detail: `${relFile} menyisipkan ekspresi \`${exprMatch[0]}\` langsung ke workflow. Nilai judul/komentar PR dapat mengeksekusi perintah shell arbitrer.`,
+        detail: `${relFile} menyisipkan ekspresi \`${runInjectMatch.trim()}\` langsung ke blok \`run:\` workflow. Nilai judul/komentar PR dapat mengeksekusi perintah shell arbitrer.`,
         file: relFile,
         remediation: 'Masukkan nilai `github.event.*` ke blok `env:` terlebih dahulu, lalu baca sebagai `"$ENV_VAR"` di `run:`.',
       });

@@ -1,0 +1,2 @@
+const PRIVATE_R2_PREFIXES = ['private/', 'deliverables/'];
+export default { async fetch(req, env) { const url = new URL(req.url); const key = url.pathname.slice(1); if (key.includes('..') || PRIVATE_R2_PREFIXES.some(p => key.startsWith(p))) return new Response('403', { status: 403 }); const obj = await env.BUCKET.get(key); return new Response(obj.body, { headers: { 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" } }); } };

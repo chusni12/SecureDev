@@ -1,0 +1,7 @@
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  t:
+    steps:
+      - uses: actions/checkout@v4

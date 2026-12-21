@@ -1,0 +1,1 @@
+export const Seo = ({ d }: any) => <script type="application/ld+json">{JSON.stringify(d)}</script>;

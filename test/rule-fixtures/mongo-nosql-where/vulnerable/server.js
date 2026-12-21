@@ -1,0 +1,1 @@
+export const q = (U) => U.find({ $where: 'this.a > 1' });

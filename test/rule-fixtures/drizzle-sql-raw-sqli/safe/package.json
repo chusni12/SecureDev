@@ -1,0 +1,1 @@
+{"dependencies":{"drizzle-orm":"^0.38.0"},"scripts":{"build":"echo ok"}}

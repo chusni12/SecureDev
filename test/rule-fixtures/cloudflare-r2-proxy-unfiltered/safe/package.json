@@ -1,0 +1,12 @@
+{
+  "name": "cf-fx",
+  "dependencies": {
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "scripts": {
+    "build": "echo ok"
+  }
+}

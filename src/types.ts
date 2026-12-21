@@ -9,6 +9,37 @@ export type SecurityPillarInput = SecurityPillarId | 'database-rls';
 
 export type SecurityStatus = 'passed' | 'warning' | 'failed';
 export type SecurityFindingLevel = 'info' | 'warning' | 'critical';
+export type RuleSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export type RuleStackCategory =
+  | 'supabase'
+  | 'cloudflare'
+  | 'firebase'
+  | 'mongodb'
+  | 'sql-orm'
+  | 'redis'
+  | 'aws-docker-iac'
+  | 'secrets'
+  | 'web-auth-sast'
+  | 'ast-taint'
+  | 'endpoint-matrix'
+  | 'supply-chain'
+  | 'dependencies'
+  | 'build-git'
+  | 'dast-verify';
+
+export interface RuleMetadata {
+  id: string;
+  title: string;
+  severity: RuleSeverity;
+  cwe: string;
+  owasp: string[];
+  compliance: string[];
+  stackCategory: RuleStackCategory;
+  description: string;
+  remediation: string;
+  idPrefixes: string[];
+}
 
 export type DetectedDatabase =
   | 'supabase'
@@ -97,15 +128,20 @@ export interface StackProfile {
 
 export interface SecurityFinding {
   id: string;
+  ruleId?: string;
   category: SecurityPillarId;
   level: SecurityFindingLevel;
+  severity?: RuleSeverity;
   title: string;
   detail: string;
+  description?: string;
   file?: string;
   line?: number;
   remediation?: string;
   provider?: string;
   cwe?: string;
+  owasp?: string[];
+  stackCategory?: RuleStackCategory;
   compliance?: string[];
 }
 

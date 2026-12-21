@@ -1,0 +1,1 @@
+export const q = (U, req) => U.findOne({ email: String(req.body.email) });
