@@ -78,10 +78,15 @@ scrdev detect "/path/ke/proyek"
 # Mode CI strict (exit code 1 jika ada critical atau warning)
 scrdev scan . --strict
 
-# Output JSON / AI Auto-Fix Prompt / File Markdown
+# Output JSON / SARIF 2.1.0 / AI Auto-Fix Prompt / File Markdown
 scrdev scan . --json
+scrdev scan . --sarif ./scrdev.sarif
 scrdev scan . --prompt
 scrdev scan . --md ./scrdev-report.md --out ./scrdev-report.json
+
+# Ekspor CycloneDX v1.5 SBOM & Verifikasi Live Target (DAST Read-Only + Cloud Drift)
+scrdev sbom . --out ./sbom.cdx.json
+scrdev verify --url https://example.com --path . --cloud
 
 # Filter pilar tertentu
 scrdev scan . --pillar database-security,api-secrets --fail-on-critical
@@ -132,3 +137,19 @@ console.log(stack.databases, report.overallScore, report.overallStatus);
 ```bash
 npm test
 ```
+
+## Standar Keamanan & Pemetaan Kepatuhan (v3.0.0)
+
+Selain audit statis lintas stack, ScrDev v3.0.0 menambahkan:
+- **AST Dataflow Taint Engine** (`typescript` Compiler API) untuk mendeteksi aliran input request ke sink berbahaya (`exec`, `eval`, `fetch` SSRF, filesystem traversal).
+- **Endpoint Security Matrix & Audit Trail (`CWE-778`)** untuk memastikan endpoint mutasi memiliki validasi skema dan jejak audit forensik.
+- **Git History Secret Scanner, CI/CD GitHub Actions Audit & CycloneDX v1.5 SBOM** (`scrdev sbom`).
+- **Live Read-Only DAST & Cloud Drift Verifier** (`scrdev verify --url <domain> --cloud`).
+- **Compliance Mapping & Output `--sarif`** terpetakan ke **OWASP ASVS**, **OWASP API Top 10**, **NIST SSDF**, **ISO 27001**, dan **BSSN**.
+
+## Lisensi & Kredit (Attribution)
+
+Proyek ini dilisensikan di bawah **[Apache License 2.0](./LICENSE)** (`Copyright 2026 chusni12`).
+
+- **Creator & Maintainer:** `chusni12` — [github.com/chusni12/SecureDev](https://github.com/chusni12/SecureDev)
+- **Atribusi Wajib (`NOTICE`):** Sesuai Pasal 4(d) Apache License 2.0, setiap salinan, distribusi ulang, atau *derivative work* dari ScrDev dapat digunakan secara bebas (komersial maupun non-komersial), namun **wajib mempertahankan berkas [`NOTICE`](./NOTICE), [`LICENSE`](./LICENSE), serta atribusi pembuat asli**.

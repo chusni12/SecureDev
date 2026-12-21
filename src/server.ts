@@ -289,6 +289,10 @@ function renderDashboardHtml(defaultPath: string): string {
 
     runScan();
   </script>
+  <footer style="padding:10px 20px;border-top:1px solid #1e293b;background:#0b101b;font-size:11px;color:#64748b;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+    <span>ScrDev v${SCRDEV_VERSION} — Created by <strong style="color:#94a3b8">chusni12</strong></span>
+    <span>License: Apache-2.0 (NOTICE retained) &bull; <a href="https://github.com/chusni12/SecureDev" target="_blank" rel="noreferrer" style="color:#38bdf8;text-decoration:none">github.com/chusni12/SecureDev</a></span>
+  </footer>
 </body>
 </html>`;
 }

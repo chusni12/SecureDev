@@ -7,7 +7,15 @@ import type {
   SecurityScanOptions,
   SecurityStatus,
 } from './types.js';
-import { SCRDEV_VERSION, normalizePillarId, resolveEffectiveProjectRoot } from './utils.js';
+import {
+  SCRDEV_AUTHOR,
+  SCRDEV_LICENSE,
+  SCRDEV_REPO_URL,
+  SCRDEV_VERSION,
+  normalizePillarId,
+  resolveEffectiveProjectRoot,
+} from './utils.js';
+import { applyComplianceMapping } from './compliance.js';
 import { detectProjectStack } from './stack-detector.js';
 import { auditDatabaseSecurity } from './scanners/database/index.js';
 import { auditApiSecrets } from './scanners/api-secrets.js';
@@ -59,7 +67,7 @@ export async function runSecurityAudit(
 
   const tasks: Promise<SecurityPillarResult>[] = [];
   if (selectedSet.has('database-security')) tasks.push(auditDatabaseSecurity(projectPath, detectedStack));
-  if (selectedSet.has('api-secrets')) tasks.push(auditApiSecrets(projectPath, detectedStack));
+  if (selectedSet.has('api-secrets')) tasks.push(auditApiSecrets(projectPath, detectedStack, options));
   if (selectedSet.has('vulnerable-dependencies')) tasks.push(auditDependencies(projectPath, detectedStack));
   if (selectedSet.has('build-integrity')) tasks.push(auditBuildIntegrity(projectPath, detectedStack, gitSync));
 
@@ -93,9 +101,12 @@ export async function runSecurityAudit(
 
   const canDeploy = criticals === 0 && overallStatus !== 'failed';
 
-  return {
+  return applyComplianceMapping({
     tool: 'ScrDev',
     version: SCRDEV_VERSION,
+    author: SCRDEV_AUTHOR,
+    license: SCRDEV_LICENSE,
+    repository: SCRDEV_REPO_URL,
     timestamp: new Date().toISOString(),
     projectPath,
     detectedStack,
@@ -110,5 +121,5 @@ export async function runSecurityAudit(
       criticals,
     },
     gitSync,
-  };
+  });
 }

@@ -16,6 +16,7 @@ import {
   readFileSafe,
   walkFiles,
 } from '../utils.js';
+import { scanCiCdWorkflows, scanPackageLifecycleScripts } from './supply-chain.js';
 
 const execAsync = promisify(exec);
 
@@ -361,7 +362,19 @@ export async function auditBuildIntegrity(
     }
   }
 
-  // 6. Git Remote Sync Status
+  // 6. CI/CD Workflows & Package Lifecycle Security
+  for (const sf of [...scanCiCdWorkflows(targetDir), ...scanPackageLifecycleScripts(targetDir)]) {
+    findings.push(sf);
+    if (sf.level === 'critical') {
+      status = 'failed';
+      score -= 35;
+    } else if (sf.level === 'warning') {
+      if (status === 'passed') status = 'warning';
+      score -= 15;
+    }
+  }
+
+  // 7. Git Remote Sync Status
   if (gitSync && gitSync.isGit) {
     const shortLocal = gitSync.localCommit ? gitSync.localCommit.slice(0, 7) : 'unknown';
     const shortRemote = gitSync.remoteCommit ? gitSync.remoteCommit.slice(0, 7) : '-';

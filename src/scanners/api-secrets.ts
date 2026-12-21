@@ -21,6 +21,9 @@ import {
   validateSupabaseJwt,
   walkFiles,
 } from '../utils.js';
+import { scanAstTaintFlows } from './ast-taint.js';
+import { scanEndpointSecurityMatrix } from './endpoint-matrix.js';
+import { scanGitHistorySecrets } from './supply-chain.js';
 
 const execAsync = promisify(exec);
 
@@ -225,7 +228,8 @@ function isLikelyClientFile(relFile: string, stack: StackProfile): boolean {
 
 export async function auditApiSecrets(
   targetDir: string,
-  stack: StackProfile
+  stack: StackProfile,
+  options: { skipGitHistory?: boolean } = {}
 ): Promise<SecurityPillarResult> {
   const startTime = Date.now();
   const findings: SecurityFinding[] = [];
@@ -1415,6 +1419,18 @@ export async function auditApiSecrets(
         scanBundleFile(f, false);
       }
     }
+  }
+
+  // Run AST Dataflow Taint Engine, Endpoint Security Matrix & Git History Secret Scanner
+  const extraFindings: SecurityFinding[] = [
+    ...(await scanAstTaintFlows(targetDir)),
+    ...scanEndpointSecurityMatrix(targetDir),
+    ...(options.skipGitHistory ? [] : await scanGitHistorySecrets(targetDir)),
+  ];
+  for (const ef of extraFindings) {
+    pushUniqueFinding(ef);
+    if (ef.level === 'critical') markCritical(45);
+    else if (ef.level === 'warning') markWarning(15);
   }
 
   if (findings.length === 0) {

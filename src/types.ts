@@ -106,6 +106,13 @@ export interface SecurityFinding {
   remediation?: string;
   provider?: string;
   cwe?: string;
+  compliance?: string[];
+}
+
+export interface ComplianceControlSummary {
+  framework: string;
+  failedFindings: number;
+  controls: string[];
 }
 
 export interface SecurityPillarResult {
@@ -148,6 +155,9 @@ export interface SecurityGitSyncInfo {
 export interface SecurityAuditReport {
   tool: 'ScrDev';
   version: string;
+  author?: string;
+  license?: string;
+  repository?: string;
   timestamp: string;
   projectPath: string;
   detectedStack: StackProfile;
@@ -156,6 +166,7 @@ export interface SecurityAuditReport {
   canDeploy: boolean;
   pillars: SecurityPillarResult[];
   summary: SecurityAuditSummary;
+  complianceSummary?: ComplianceControlSummary[];
   gitSync?: SecurityGitSyncInfo;
 }
 
@@ -163,4 +174,29 @@ export interface SecurityScanOptions {
   pillars?: SecurityPillarInput[];
   skipDeps?: boolean;
   skipGitFetch?: boolean;
+  skipGitHistory?: boolean;
+}
+
+export interface LiveVerifyCheckResult {
+  id: string;
+  level: SecurityFindingLevel;
+  title: string;
+  detail: string;
+  cwe?: string;
+  compliance?: string[];
+  remediation?: string;
+}
+
+export interface LiveVerifyReport {
+  tool: 'ScrDev';
+  version: string;
+  author: string;
+  license: string;
+  repository: string;
+  timestamp: string;
+  targetUrl?: string;
+  projectPath?: string;
+  overallStatus: SecurityStatus;
+  overallScore: number;
+  checks: LiveVerifyCheckResult[];
 }

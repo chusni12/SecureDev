@@ -16,6 +16,9 @@ import {
 import { startSecurityServer } from './server.js';
 import { startMcpStdioServer } from './mcp.js';
 import { startInteractiveMenu } from './interactive.js';
+import { formatSarifReport } from './compliance.js';
+import { generateCycloneDxSbom } from './scanners/supply-chain.js';
+import { verifyLiveTarget } from './verify.js';
 import type { SecurityPillarId } from './types.js';
 import { SCRDEV_VERSION, copyToClipboard, normalizePillarId, stripAnsi } from './utils.js';
 
@@ -29,6 +32,8 @@ function parseArgs(argv: string[]): ParsedArgs {
   const knownCommands = new Set([
     'scan',
     'detect',
+    'sbom',
+    'verify',
     'serve',
     'mcp',
     'menu',
@@ -90,6 +95,10 @@ Penggunaan:
   scrdev scan [path] [opsi]     Memindai keamanan proyek secara menyeluruh (default: cwd)
   scrdev [path] [opsi]          Sama dengan 'scrdev scan [path]'
   scrdev detect [path] [--json] Mendeteksi stack DB/ORM/Cloud/Framework proyek secara cepat
+  scrdev sbom [path] [--out <file>]
+                                Menghasilkan SBOM CycloneDX v1.5 JSON
+  scrdev verify [--url https://...] [--path <dir>] [--cloud] [--json]
+                                Verifikasi live HTTP headers, CORS, file exposure & cloud drift (read-only)
   scrdev serve [--port 4050] [--path <dir>]
                                 Menyalakan Web Dashboard & REST API (/api/security/audit)
   scrdev mcp                    Menjalankan MCP JSON-RPC stdio server
@@ -97,6 +106,7 @@ Penggunaan:
 
 Opsi 'scan':
   --json                        Cetak laporan JSON lengkap ke stdout
+  --sarif [file]                Ekspor / cetak laporan format SARIF v2.1.0 (GitHub Code Scanning)
   --prompt                      Cetak prompt Auto-Fix & Deep-Audit AI (otomatis split multi-part jika besar)
   --batch-size <5-50>           Maks file hotspot per batch ruang kode untuk --prompt (default: 10)
   --token-budget <100k|200k>    Budget konteks token AI per part untuk --prompt (default: 100k)
@@ -107,6 +117,7 @@ Opsi 'scan':
   --pillar <id1,id2>            Filter pilar (database-security,api-secrets,vulnerable-dependencies,build-integrity)
   --skip-deps                   Lewati audit CVE dependensi
   --skip-git-fetch              Lewati git fetch origin
+  --skip-git-history            Lewati pemindaian secret di riwayat commit Git
   --fail-on-critical            Exit code 1 jika terdapat temuan critical
   --strict                      Exit code 1 jika terdapat temuan critical atau warning
 `);
@@ -151,6 +162,55 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'sbom') {
+    const targetPath = path.resolve(
+      positionals[0] || (typeof flags.path === 'string' ? flags.path : process.cwd())
+    );
+    const sbom = generateCycloneDxSbom(targetPath);
+    const jsonOut = JSON.stringify(sbom, null, 2);
+    if (typeof flags.out === 'string') {
+      const outPath = path.resolve(flags.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, jsonOut, 'utf-8');
+      console.error(`[ScrDev] CycloneDX v1.5 SBOM (${sbom.components.length} components) disimpan ke: ${outPath}`);
+    } else {
+      console.log(jsonOut);
+    }
+    return;
+  }
+
+  if (command === 'verify') {
+    const url = typeof flags.url === 'string' ? flags.url : undefined;
+    const targetPath =
+      typeof flags.path === 'string'
+        ? path.resolve(flags.path)
+        : positionals[0] && !/^https?:\/\//i.test(positionals[0])
+        ? path.resolve(positionals[0])
+        : process.cwd();
+    const effectiveUrl =
+      url || (positionals[0] && /^https?:\/\//i.test(positionals[0]) ? positionals[0] : undefined);
+    const verifyReport = await verifyLiveTarget({
+      url: effectiveUrl,
+      projectPath: targetPath,
+      checkCloud: flags.cloud === true,
+    });
+    if (flags.json === true) {
+      console.log(JSON.stringify(verifyReport, null, 2));
+    } else {
+      console.log(`=== ScrDev v${verifyReport.version} — LIVE DAST & CLOUD VERIFIER ===`);
+      if (verifyReport.targetUrl) console.log(`Target : ${verifyReport.targetUrl}`);
+      console.log(`Status : ${verifyReport.overallStatus.toUpperCase()} | Score: ${verifyReport.overallScore}/100`);
+      for (const c of verifyReport.checks) {
+        console.log(`- [${c.level.toUpperCase()}] ${c.title}: ${c.detail}`);
+      }
+      console.log(`\nCreated by ${verifyReport.author} (${verifyReport.license}) | ${verifyReport.repository}`);
+    }
+    if (verifyReport.overallStatus === 'failed' || (flags.strict === true && verifyReport.overallStatus !== 'passed')) {
+      process.exit(1);
+    }
+    return;
+  }
+
   if (command === 'detect') {
     const targetPath = path.resolve(
       positionals[0] || (typeof flags.path === 'string' ? flags.path : process.cwd())
@@ -188,12 +248,19 @@ async function main(): Promise<void> {
     pillars: pillars.length > 0 ? pillars : undefined,
     skipDeps: flags['skip-deps'] === true,
     skipGitFetch: flags['skip-git-fetch'] === true,
+    skipGitHistory: flags['skip-git-history'] === true,
   });
 
   if (typeof flags.out === 'string') {
     const outPath = path.resolve(flags.out);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, JSON.stringify(report, null, 2), 'utf-8');
+  }
+
+  if (typeof flags.sarif === 'string') {
+    const sarifPath = path.resolve(flags.sarif);
+    fs.mkdirSync(path.dirname(sarifPath), { recursive: true });
+    fs.writeFileSync(sarifPath, formatSarifReport(report), 'utf-8');
   }
 
   if (typeof flags.md === 'string') {
@@ -203,7 +270,9 @@ async function main(): Promise<void> {
   }
 
   let printedOutput = '';
-  if (flags.json === true) {
+  if (flags.sarif === true) {
+    printedOutput = formatSarifReport(report);
+  } else if (flags.json === true) {
     printedOutput = JSON.stringify(report, null, 2);
   } else if (flags.prompt === true) {
     const batchSize =

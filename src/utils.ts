@@ -3,7 +3,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { SecurityPillarId, SecurityPillarInput } from './types.js';
 
-export const SCRDEV_VERSION = '2.6.0';
+export const SCRDEV_VERSION = '3.0.0';
+export const SCRDEV_AUTHOR = 'chusni12';
+export const SCRDEV_LICENSE = 'Apache-2.0';
+export const SCRDEV_REPO_URL = 'https://github.com/chusni12/SecureDev';
 
 export const DEFAULT_EXCLUDE_DIRS = new Set([
   'node_modules',
