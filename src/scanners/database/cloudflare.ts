@@ -7,6 +7,7 @@ import type { SubScannerResult } from './supabase.js';
 import {
   CODE_EXTS,
   DEFAULT_EXCLUDE_DIRS,
+  getLineAndColumn,
   getLineNumber,
   isSafeSqlPlaceholderInterpolation,
   isTestOrFixtureFile,
@@ -284,6 +285,43 @@ export async function scanCloudflare(targetDir: string): Promise<SubScannerResul
             hasWarning = true;
             penalty += 15;
           }
+        }
+      }
+
+      // 3D-bis. Cloudflare Worker Open Redirect via Response.redirect(userControlledUrl)
+      const redirectRegex = /\bResponse\.redirect\s*\(\s*([^,)]+)/g;
+      let redirMatch: RegExpExecArray | null;
+      while ((redirMatch = redirectRegex.exec(content)) !== null) {
+        const rawTarget = redirMatch[1].trim();
+        if (/^['"]https?:\/\//i.test(rawTarget)) continue;
+        const surrounding = content.slice(Math.max(0, redirMatch.index - 450), redirMatch.index + 120);
+        const hasRedirectGuard =
+          /(?:ALLOWED_[A-Z0-9_]*(?:HOSTS?|ORIGINS?|REDIRECTS?)|isAllowedRedirect|isSafeRedirect|sanitizeRedirect|startsWith\s*\(\s*['"]\/['"]\s*\)[\s\S]{0,120}!.*\.startsWith\s*\(\s*['"]\/\/['"])/i.test(
+            surrounding
+          );
+        const looksUntrusted =
+          /(?:searchParams|url\.searchParams|request\.|req\.|c\.req\.|next|redirect|returnTo|callback|target)/i.test(
+            surrounding
+          );
+        if (!hasRedirectGuard && looksUntrusted) {
+          const { line, column } = getLineAndColumn(content, redirMatch.index);
+          findings.push({
+            id: `cf-worker-open-redirect-${path.basename(relFile)}-${line}`,
+            ruleId: 'cloudflare-worker-open-redirect',
+            category: 'database-security',
+            provider: 'cloudflare',
+            cwe: 'CWE-601',
+            level: 'warning',
+            title: '[Cloudflare Workers] Potensi Open Redirect pada Response.redirect()',
+            detail: `${relFile}:${line}:${column} meneruskan target redirect (\`${rawTarget}\`) dari input request/query ke \`Response.redirect()\` tanpa validasi allowlist origin atau penolakan \`//\` dan \`/\\\`.`,
+            file: relFile,
+            line,
+            column,
+            remediation:
+              'Validasi target redirect menggunakan `new URL(target, url.origin)`, pastikan `parsed.origin === url.origin` (atau cocokkan `ALLOWED_HOSTS`), dan tolak `target.startsWith("//")` maupun `/\\\\`.',
+          });
+          hasWarning = true;
+          penalty += 15;
         }
       }
     }

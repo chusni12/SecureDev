@@ -102,7 +102,7 @@ export async function runSecurityAudit(
 
   const canDeploy = criticals === 0 && overallStatus !== 'failed';
 
-  const complianceReport = applyComplianceMapping({
+  const rawReport: SecurityAuditReport = applyComplianceMapping({
     tool: 'ScrDev',
     version: SCRDEV_VERSION,
     author: SCRDEV_AUTHOR,
@@ -124,7 +124,64 @@ export async function runSecurityAudit(
     gitSync,
   });
 
-  return applySuppressionsAndBaseline(complianceReport, {
+  // Normalize file separators & deduplicate findings sharing the same canonical ruleId + file + line
+  const dedupedPillars = rawReport.pillars.map((pillar) => {
+    const seenKeys = new Set<string>();
+    const dedupedFindings = [];
+    for (const f of pillar.findings) {
+      const normalizedFile = f.file ? f.file.replace(/\\/g, '/') : undefined;
+      const normalizedFinding = normalizedFile ? { ...f, file: normalizedFile } : f;
+      const dedupKey =
+        normalizedFinding.file || normalizedFinding.line
+          ? `${normalizedFinding.ruleId || normalizedFinding.id}::${normalizedFinding.file || ''}::${normalizedFinding.line || 0}`
+          : normalizedFinding.id;
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+      dedupedFindings.push(normalizedFinding);
+    }
+    const pCrit = dedupedFindings.filter((f) => f.level === 'critical').length;
+    const pWarn = dedupedFindings.filter((f) => f.level === 'warning').length;
+    const pStatus: SecurityStatus = pCrit > 0 ? 'failed' : pWarn > 0 ? 'warning' : 'passed';
+    return {
+      ...pillar,
+      status: pStatus,
+      findings: dedupedFindings,
+    };
+  });
+
+  let finalTotal = 0;
+  let finalPassed = 0;
+  let finalWarnings = 0;
+  let finalCriticals = 0;
+  for (const pillar of dedupedPillars) {
+    for (const finding of pillar.findings) {
+      finalTotal++;
+      if (finding.level === 'critical') finalCriticals++;
+      else if (finding.level === 'warning') finalWarnings++;
+      else finalPassed++;
+    }
+  }
+  const finalStatus: SecurityStatus =
+    finalCriticals > 0 || dedupedPillars.some((p) => p.status === 'failed')
+      ? 'failed'
+      : finalWarnings > 0 || dedupedPillars.some((p) => p.status === 'warning')
+        ? 'warning'
+        : 'passed';
+
+  const normalizedReport: SecurityAuditReport = {
+    ...rawReport,
+    pillars: dedupedPillars,
+    overallStatus: finalStatus,
+    canDeploy: finalCriticals === 0 && finalStatus !== 'failed',
+    summary: {
+      totalChecks: finalTotal,
+      passedChecks: finalPassed,
+      warnings: finalWarnings,
+      criticals: finalCriticals,
+    },
+  };
+
+  return applySuppressionsAndBaseline(normalizedReport, {
     ignoreFile: options.ignoreFile,
     baselineFile: options.baselineFile,
   });

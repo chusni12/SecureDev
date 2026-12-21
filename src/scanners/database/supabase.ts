@@ -4,10 +4,12 @@ import type { SecurityFinding } from '../../types.js';
 import {
   DEFAULT_EXCLUDE_DIRS,
   extractBalancedParenExpr,
+  getLineAndColumn,
   getLineNumber,
   hasOwnerOrAuthFilter,
   isAlwaysTrueExpr,
   isSensitivePrivateTable,
+  isTestOrFixtureFile,
   normalizeSqlTableName,
   readFileSafe,
   splitSqlStatementsWithLines,
@@ -1284,6 +1286,47 @@ export async function scanSupabase(targetDir: string): Promise<SubScannerResult>
             }
           }
         }
+      }
+    }
+  }
+
+  // Audit client & Edge Function Supabase PostgREST filter injection (.or(`...${x}...`) / .filter(..., `...${x}...`))
+  const postgrestScanRoots = [
+    path.join(targetDir, 'src'),
+    path.join(targetDir, 'supabase', 'functions'),
+  ].filter((d) => fs.existsSync(d));
+  for (const rootDir of postgrestScanRoots) {
+    const tsFiles = walkFiles(rootDir, new Set(['.ts', '.tsx', '.js', '.jsx']), DEFAULT_EXCLUDE_DIRS, false);
+    for (const tf of tsFiles) {
+      const relSrc = path.relative(targetDir, tf);
+      if (isTestOrFixtureFile(relSrc)) continue;
+      const srcContent = readFileSafe(tf);
+      if (!srcContent) continue;
+      const pgRegex = /\.(?:or|filter)\s*\([^)]*?`[^`]*\$\{([^}]+)\}[^`]*`[^)]*\)/g;
+      let m: RegExpExecArray | null;
+      while ((m = pgRegex.exec(srcContent)) !== null) {
+        const expr = m[1];
+        if (/(?:encodeURIComponent|escapePostgrest|sanitize|Number\(|parseInt|z\.|SAFE_)/i.test(expr)) {
+          continue;
+        }
+        const { line, column } = getLineAndColumn(srcContent, m.index);
+        findings.push({
+          id: `supabase-postgrest-filter-injection-${path.basename(relSrc)}-${line}`,
+          ruleId: 'supabase-postgrest-filter-injection',
+          category: 'database-security',
+          provider: 'supabase',
+          cwe: 'CWE-89',
+          level: 'critical',
+          title: '[Supabase] Potensi PostgREST Filter Injection pada .or() / .filter()',
+          detail: `${relSrc}:${line}:${column} menyisipkan variabel tidak tervalidasi \`\${${expr.trim()}}\` langsung ke PostgREST \`.or()\`/\`.filter()\`, sehingga penyerang dapat menyuntikkan operator logika/koma PostgREST.`,
+          file: relSrc,
+          line,
+          column,
+          remediation:
+            'Gunakan method builder terparameterisasi (`.eq()`, `.ilike()`, `.in()`) atau bersihkan karakter operator PostgREST (`.,():"`) sebelum interpolasi.',
+        });
+        hasCritical = true;
+        penalty += 30;
       }
     }
   }

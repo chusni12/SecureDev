@@ -1,0 +1,1 @@
+{"name":"cf-redirect-fx","devDependencies":{"wrangler":"^4.0.0"},"scripts":{"build":"echo ok"}}

@@ -93,7 +93,7 @@ export function formatTerminalReport(report: SecurityAuditReport): string {
           : `${ANSI.yellow}${ANSI.bold}[WARNING]${ANSI.reset}`;
       const cweTag = f.cwe ? ` ${ANSI.dim}(${f.cwe})${ANSI.reset}` : '';
       const compTag = f.compliance?.length ? ` ${ANSI.dim}[${f.compliance.slice(0, 2).join(', ')}]${ANSI.reset}` : '';
-      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
+      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}${f.column ? `:${f.column}` : ''}` : ''})` : '';
       lines.push(`${idx + 1}. ${badge}${cweTag}${compTag} ${f.title}${ANSI.dim}${loc}${ANSI.reset}`);
       lines.push(`   ${f.detail}`);
       if (f.remediation) {
@@ -160,7 +160,7 @@ export function formatMarkdownReport(report: SecurityAuditReport): string {
       return;
     }
     for (const f of list) {
-      const loc = f.file ? `\`${f.file}${f.line ? `:${f.line}` : ''}\`` : '-';
+      const loc = f.file ? `\`${f.file}${f.line ? `:${f.line}${f.column ? `:${f.column}` : ''}` : ''}\`` : '-';
       const meta = [
         `**ID:** \`${f.id}\``,
         `**Kategori:** \`${f.category}\``,

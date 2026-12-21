@@ -142,7 +142,7 @@ export function formatSarifReport(report: SecurityAuditReport): string {
     locations?: Array<{
       physicalLocation: {
         artifactLocation: { uri: string };
-        region?: { startLine: number };
+        region?: { startLine: number; startColumn?: number };
       };
     }>;
   }> = [];
@@ -193,7 +193,14 @@ export function formatSarifReport(report: SecurityAuditReport): string {
                 {
                   physicalLocation: {
                     artifactLocation: { uri: f.file.replace(/\\/g, '/') },
-                    ...(f.line && f.line > 0 ? { region: { startLine: f.line } } : {}),
+                    ...(f.line && f.line > 0
+                      ? {
+                          region: {
+                            startLine: f.line,
+                            ...(f.column && f.column > 0 ? { startColumn: f.column } : {}),
+                          },
+                        }
+                      : {}),
                   },
                 },
               ],

@@ -137,6 +137,7 @@ export interface SecurityFinding {
   description?: string;
   file?: string;
   line?: number;
+  column?: number;
   remediation?: string;
   provider?: string;
   cwe?: string;

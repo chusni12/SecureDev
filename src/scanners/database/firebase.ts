@@ -4,6 +4,7 @@ import type { SecurityFinding } from '../../types.js';
 import type { SubScannerResult } from './supabase.js';
 import {
   DEFAULT_EXCLUDE_DIRS,
+  getLineAndColumn,
   getLineNumber,
   isSensitivePrivateTable,
   readFileSafe,
@@ -125,6 +126,38 @@ export async function scanFirebase(targetDir: string): Promise<SubScannerResult>
         });
         hasWarning = true;
         penalty += 15;
+      }
+    }
+
+    // 1D. Firebase Storage write/create/update without resource size & contentType guard
+    if (kind === 'Firebase Storage') {
+      const storageWriteRegex =
+        /\ballow\s+([a-z,\s]*\b(?:write|create|update)\b[a-z,\s]*):\s*if\s+([^;]+);/gi;
+      while ((m = storageWriteRegex.exec(clean)) !== null) {
+        const cond = m[2].trim();
+        if (/^(?:true|false|1\s*==\s*1)$/i.test(cond)) continue;
+        const hasSizeCheck = /request\.resource\.size\s*[<≤]/i.test(cond);
+        const hasContentTypeCheck = /request\.resource\.contentType/i.test(cond);
+        if (!hasSizeCheck && !hasContentTypeCheck) {
+          const { line, column } = getLineAndColumn(clean, m.index);
+          findings.push({
+            id: `firebase-storage-unbounded-write-${line}`,
+            ruleId: 'firebase-storage-unbounded-write',
+            category: 'database-security',
+            provider: 'firebase',
+            cwe: 'CWE-400',
+            level: 'warning',
+            title: '[Firebase Storage] Upload Write Tanpa Batas Ukuran (`request.resource.size`) & Content-Type',
+            detail: `${relFile}:${line}:${column} mengizinkan upload/write ke Firebase Storage tanpa membatasi \`request.resource.size\` maupun \`request.resource.contentType\`, sehingga berisiko DoS kuota storage atau unggahan file berbahaya.`,
+            file: relFile,
+            line,
+            column,
+            remediation:
+              'Wajibkan `request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches(\'image/.*\')`.',
+          });
+          hasWarning = true;
+          penalty += 15;
+        }
       }
     }
   }

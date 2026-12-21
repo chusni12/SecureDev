@@ -5,6 +5,7 @@ import type { SubScannerResult } from './supabase.js';
 import {
   CODE_EXTS,
   DEFAULT_EXCLUDE_DIRS,
+  getLineAndColumn,
   getLineNumber,
   isSafeSqlPlaceholderInterpolation,
   isTestOrFixtureFile,
@@ -175,6 +176,36 @@ export async function scanSqlAndOrm(
         remediation: isSslModeDisable
           ? 'Gunakan `sslmode=require` atau `sslmode=verify-full` untuk koneksi database non-lokal.'
           : 'Aktifkan `rejectUnauthorized: true` dan sertakan CA certificate penyedia database Anda.',
+      });
+      hasWarning = true;
+      penalty += 15;
+    }
+
+    // 2F. ORM Mass Assignment via direct unvalidated req.body in Prisma/Drizzle/TypeORM writes
+    const massAssignRegex =
+      /\.(?:create|update|upsert|createMany|updateMany|values|set|save)\s*\(\s*(?:\{\s*(?:[\s\S]{0,120}?\bdata\s*:\s*|create\s*:\s*|update\s*:\s*)?req\.body\b|\breq\.body\b)\s*[,)}]/g;
+    while ((m = massAssignRegex.exec(content)) !== null) {
+      const preWindow = content.slice(Math.max(0, m.index - 400), m.index + m[0].length);
+      const hasSchemaValidation =
+        /(?:z\.object|safeParse\s*\(\s*req\.body|parse\s*\(\s*req\.body|validate\w*\s*\(\s*req\.body|schema\.validate)/i.test(
+          preWindow
+        );
+      if (hasSchemaValidation) continue;
+      const { line, column } = getLineAndColumn(content, m.index);
+      findings.push({
+        id: `orm-mass-assignment-${path.basename(relFile)}-${line}`,
+        ruleId: 'orm-mass-assignment',
+        category: 'database-security',
+        provider: 'sql-orm',
+        cwe: 'CWE-915',
+        level: 'warning',
+        title: '[SQL/ORM] Mass Assignment via Pemberian Langsung `req.body` ke Query Write',
+        detail: `${relFile}:${line}:${column} meneruskan \`req.body\` mentah langsung ke operasi mutasi ORM (\`.create()\`/\`.update()\`/\`.values()\`/\`.save()\`) tanpa validasi skema allowlist field, sehingga penyerang dapat memodifikasi kolom sensitif (\`role\`, \`isAdmin\`, \`balance\`).`,
+        file: relFile,
+        line,
+        column,
+        remediation:
+          'Parse `req.body` dengan skema ketat (mis. `const parsed = UpdateProfileSchema.parse(req.body)`) atau petakan kolom yang diizinkan secara eksplisit.',
       });
       hasWarning = true;
       penalty += 15;

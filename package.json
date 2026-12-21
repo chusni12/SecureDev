@@ -47,7 +47,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test test/scrdev.test.mjs test/rule-fixtures.test.mjs test/phase2-ci.test.mjs",
+    "test": "npm run build && node --test test/scrdev.test.mjs test/rule-fixtures.test.mjs test/phase2-ci.test.mjs test/phase3-analysis.test.mjs",
     "scan": "node ./bin/scrdev.js scan",
     "detect": "node ./bin/scrdev.js detect",
     "serve": "node ./bin/scrdev.js serve",

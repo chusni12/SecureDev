@@ -185,6 +185,20 @@ export function getLineNumber(content: string, index: number): number {
   return line;
 }
 
+export function getLineAndColumn(content: string, index: number): { line: number; column: number } {
+  if (index <= 0) return { line: 1, column: 1 };
+  let line = 1;
+  let lastNewline = -1;
+  const limit = Math.min(index, content.length);
+  for (let i = 0; i < limit; i++) {
+    if (content.charCodeAt(i) === 10) {
+      line++;
+      lastNewline = i;
+    }
+  }
+  return { line, column: limit - lastNewline };
+}
+
 export function clampScore(score: number): number {
   return Math.max(0, Math.min(100, Math.round(score)));
 }

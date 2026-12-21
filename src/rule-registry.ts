@@ -279,6 +279,17 @@ export const RULE_REGISTRY: RuleMetadata[] = [
     remediation: 'Tambahkan `[functions.<nama>]` dengan `verify_jwt = false` dan verifikasi HMAC/secret di handler.',
     idPrefixes: ['edge-webhook-missing-verify-jwt-false-', 'edge-internal-key-verify-jwt-mismatch-'],
   }),
+  defRule({
+    id: 'supabase-postgrest-filter-injection',
+    title: 'PostgREST Filter Injection pada Supabase .or() / .filter()',
+    severity: 'critical',
+    cwe: 'CWE-89',
+    owasp: ['OWASP-ASVS-V5.3', 'OWASP-API8', 'OWASP-A03:2021'],
+    stackCategory: 'supabase',
+    description: 'Interpolasi variabel tidak tervalidasi langsung ke `.or()`/`.filter()` memungkinkan injeksi operator PostgREST.',
+    remediation: 'Gunakan builder query terparameterisasi (`.eq()`, `.ilike()`, `.in()`) atau sanitasi operator PostgREST.',
+    idPrefixes: ['supabase-postgrest-filter-injection-'],
+  }),
 
   // ── Cloudflare (Workers / D1 / R2 / KV) ────────────────────────────────────
   defRule({
@@ -380,6 +391,17 @@ export const RULE_REGISTRY: RuleMetadata[] = [
     remediation: 'Bungkus response SSR Worker dengan security headers.',
     idPrefixes: ['cf-worker-ssr-missing-security-headers'],
   }),
+  defRule({
+    id: 'cloudflare-worker-open-redirect',
+    title: '[Cloudflare Workers] Potensi Open Redirect pada Response.redirect()',
+    severity: 'medium',
+    cwe: 'CWE-601',
+    owasp: ['OWASP-ASVS-V5.1', 'OWASP-API8', 'OWASP-A01:2021'],
+    stackCategory: 'cloudflare',
+    description: 'Parameter query/request diteruskan ke `Response.redirect()` tanpa allowlist host atau pemeriksaan path relatif aman.',
+    remediation: 'Validasi origin target redirect atau izinkan path relatif aman `/^\\/(?!\\/|\\\\)/`.',
+    idPrefixes: ['cf-worker-open-redirect-'],
+  }),
 
   // ── Firebase ───────────────────────────────────────────────────────────────
   defRule({
@@ -436,6 +458,17 @@ export const RULE_REGISTRY: RuleMetadata[] = [
     description: 'File JSON private key Google/Firebase Service Account berada di folder repositori.',
     remediation: 'Hapus dari repo, masukkan ke `.gitignore`, muat via secret env, dan rotasi key di GCP.',
     idPrefixes: ['firebase-service-account-json-'],
+  }),
+  defRule({
+    id: 'firebase-storage-unbounded-write',
+    title: '[Firebase Storage] Upload Write Tanpa Batas Ukuran & Content-Type',
+    severity: 'medium',
+    cwe: 'CWE-400',
+    owasp: ['OWASP-ASVS-V12.1', 'OWASP-API4'],
+    stackCategory: 'firebase',
+    description: 'Rule upload Storage belum memeriksa `request.resource.size` maupun `request.resource.contentType`.',
+    remediation: 'Wajibkan batas `request.resource.size < ...` dan allowlist `request.resource.contentType`.',
+    idPrefixes: ['firebase-storage-unbounded-write-'],
   }),
 
   // ── MongoDB / SQL-ORM / Redis / Cloud Infra ───────────────────────────────
@@ -559,6 +592,17 @@ export const RULE_REGISTRY: RuleMetadata[] = [
     description: 'Koneksi DB mengizinkan koneksi plaintext atau sertifikat tidak valid.',
     remediation: 'Gunakan `sslmode=verify-full` dan `rejectUnauthorized: true`.',
     idPrefixes: ['sql-ssl-disabled-'],
+  }),
+  defRule({
+    id: 'orm-mass-assignment',
+    title: '[SQL/ORM] Mass Assignment via Pemberian Langsung req.body ke Query Write',
+    severity: 'medium',
+    cwe: 'CWE-915',
+    owasp: ['OWASP-ASVS-V5.1', 'OWASP-API3', 'OWASP-A04:2021'],
+    stackCategory: 'sql-orm',
+    description: 'Objek `req.body` mentah langsung dimasukkan ke `.create()`/`.update()`/`.values()` tanpa allowlist field.',
+    remediation: 'Validasi dengan Zod/Joi atau destructuring field terizinkan sebelum menyimpan.',
+    idPrefixes: ['orm-mass-assignment-'],
   }),
   defRule({
     id: 'redis-plaintext-uri',
@@ -1027,6 +1071,17 @@ export const RULE_REGISTRY: RuleMetadata[] = [
     description: 'Pelacakan AST mendeteksi input request masuk ke operasi file tanpa `path.resolve()` + containment prefix check.',
     remediation: 'Pastikan path ternormalisasi selalu berada di dalam root direktori terizinkan.',
     idPrefixes: ['ast-taint-path-traversal-'],
+  }),
+  defRule({
+    id: 'ast-taint-sqli',
+    title: '[AST Taint] SQL Injection dari Input Request ke Raw SQL Query',
+    severity: 'critical',
+    cwe: 'CWE-89',
+    owasp: ['OWASP-ASVS-V5.3', 'OWASP-A03:2021'],
+    stackCategory: 'ast-taint',
+    description: 'Pelacakan AST mendeteksi input request masuk ke raw SQL query (`$queryRawUnsafe`/`sql.raw`/`.query()`) tanpa parameterization.',
+    remediation: 'Gunakan parameterized query atau tagged template (`$queryRaw`/`sql`).',
+    idPrefixes: ['ast-taint-sqli-'],
   }),
   defRule({
     id: 'endpoint-matrix-missing-schema-validation',
