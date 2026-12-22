@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   SecurityFinding,
@@ -17,8 +17,21 @@ import {
   walkFiles,
 } from '../utils.js';
 import { scanCiCdWorkflows, scanPackageLifecycleScripts } from './supply-chain.js';
+import { scanSuspiciousDependencies } from './ai-security.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+const GIT_SHA_REGEX = /^[0-9a-f]{40,64}$/i;
+
+function isSafeGitBranchName(branch: string): boolean {
+  return (
+    branch.length > 0 &&
+    branch.length <= 255 &&
+    !branch.startsWith('-') &&
+    !/[\x00-\x1f\x7f\\]/.test(branch) &&
+    !branch.includes('..')
+  );
+}
 
 // ==============================================================================
 // Sinkronisasi Git Remote Real-Time (Zero-Cache Remote Commit Inspector)
@@ -30,10 +43,11 @@ export async function inspectGitRemoteSync(
   const checkedAt = new Date().toISOString();
 
   try {
-    const { stdout: insideOut } = await execAsync('git rev-parse --is-inside-work-tree', {
-      cwd: targetDir,
-      timeout: 3000,
-    });
+    const { stdout: insideOut } = await execFileAsync(
+      'git',
+      ['rev-parse', '--is-inside-work-tree'],
+      { cwd: targetDir, timeout: 3000 }
+    );
     if (insideOut.trim() !== 'true') {
       return {
         isGit: false,
@@ -61,13 +75,13 @@ export async function inspectGitRemoteSync(
 
   try {
     const [branchRes, headRes, statusRes] = await Promise.all([
-      execAsync('git rev-parse --abbrev-ref HEAD', { cwd: targetDir, timeout: 3000 }).catch(() => ({
+      execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: targetDir, timeout: 3000 }).catch(() => ({
         stdout: 'HEAD',
       })),
-      execAsync('git rev-parse HEAD', { cwd: targetDir, timeout: 3000 }).catch(() => ({
+      execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: targetDir, timeout: 3000 }).catch(() => ({
         stdout: '',
       })),
-      execAsync('git status --porcelain', { cwd: targetDir, timeout: 3000 }).catch(() => ({
+      execFileAsync('git', ['status', '--porcelain'], { cwd: targetDir, timeout: 3000 }).catch(() => ({
         stdout: '',
       })),
     ]);
@@ -80,10 +94,11 @@ export async function inspectGitRemoteSync(
 
   let hasOrigin = false;
   try {
-    const { stdout: remoteOut } = await execAsync('git config --get remote.origin.url', {
-      cwd: targetDir,
-      timeout: 3000,
-    });
+    const { stdout: remoteOut } = await execFileAsync(
+      'git',
+      ['config', '--get', 'remote.origin.url'],
+      { cwd: targetDir, timeout: 3000 }
+    );
     hasOrigin = remoteOut.trim().length > 0;
   } catch {
     hasOrigin = false;
@@ -110,49 +125,54 @@ export async function inspectGitRemoteSync(
 
   try {
     if (!skipFetch) {
-      await execAsync('git fetch origin --quiet', { cwd: targetDir, timeout: 5000 }).catch(() => {});
+      await execFileAsync('git', ['fetch', 'origin', '--quiet'], { cwd: targetDir, timeout: 5000 }).catch(() => {});
     }
 
     let lsOut = '';
     if (!skipFetch) {
-      if (branch !== 'HEAD') {
-        const resBranch = await execAsync(`git ls-remote origin refs/heads/${branch}`, {
-          cwd: targetDir,
-          timeout: 5000,
-        }).catch(() => ({ stdout: '' }));
+      if (branch !== 'HEAD' && isSafeGitBranchName(branch)) {
+        const resBranch = await execFileAsync(
+          'git',
+          ['ls-remote', 'origin', `refs/heads/${branch}`],
+          { cwd: targetDir, timeout: 5000 }
+        ).catch(() => ({ stdout: '' }));
         lsOut = resBranch.stdout.trim();
       }
       if (!lsOut) {
-        const resHead = await execAsync('git ls-remote origin HEAD', {
+        const resHead = await execFileAsync('git', ['ls-remote', 'origin', 'HEAD'], {
           cwd: targetDir,
           timeout: 5000,
         }).catch(() => ({ stdout: '' }));
         lsOut = resHead.stdout.trim();
       }
-    } else if (branch !== 'HEAD') {
-      const localRemoteRef = await execAsync(`git rev-parse refs/remotes/origin/${branch}`, {
-        cwd: targetDir,
-        timeout: 3000,
-      }).catch(() => ({ stdout: '' }));
+    } else if (branch !== 'HEAD' && isSafeGitBranchName(branch)) {
+      const localRemoteRef = await execFileAsync(
+        'git',
+        ['rev-parse', '--verify', '-q', `refs/remotes/origin/${branch}`],
+        { cwd: targetDir, timeout: 3000 }
+      ).catch(() => ({ stdout: '' }));
       lsOut = localRemoteRef.stdout.trim();
     }
 
     if (lsOut) {
-      remoteCommit = lsOut.split(/[\t\s]+/)[0]?.trim() || null;
+      const candidate = lsOut.split(/[\t\s]+/)[0]?.trim() || '';
+      remoteCommit = GIT_SHA_REGEX.test(candidate) ? candidate : null;
     }
 
     if (!remoteCommit) {
       syncStatus = 'offline';
     } else if (localCommit && localCommit === remoteCommit) {
       syncStatus = 'in_sync';
-    } else if (localCommit && remoteCommit) {
+    } else if (localCommit && GIT_SHA_REGEX.test(localCommit) && remoteCommit) {
       const [behindRes, aheadRes] = await Promise.all([
-        execAsync(`git rev-list --count HEAD..${remoteCommit}`, { cwd: targetDir, timeout: 3000 }).catch(() => ({
-          stdout: '0',
-        })),
-        execAsync(`git rev-list --count ${remoteCommit}..HEAD`, { cwd: targetDir, timeout: 3000 }).catch(() => ({
-          stdout: '0',
-        })),
+        execFileAsync('git', ['rev-list', '--count', `${localCommit}..${remoteCommit}`], {
+          cwd: targetDir,
+          timeout: 3000,
+        }).catch(() => ({ stdout: '0' })),
+        execFileAsync('git', ['rev-list', '--count', `${remoteCommit}..${localCommit}`], {
+          cwd: targetDir,
+          timeout: 3000,
+        }).catch(() => ({ stdout: '0' })),
       ]);
       behind = parseInt(behindRes.stdout.trim(), 10) || 0;
       ahead = parseInt(aheadRes.stdout.trim(), 10) || 0;
@@ -362,8 +382,12 @@ export async function auditBuildIntegrity(
     }
   }
 
-  // 6. CI/CD Workflows & Package Lifecycle Security
-  for (const sf of [...scanCiCdWorkflows(targetDir), ...scanPackageLifecycleScripts(targetDir)]) {
+  // 6. CI/CD Workflows, Package Lifecycle & Supply-Chain Dependency Security
+  for (const sf of [
+    ...scanCiCdWorkflows(targetDir),
+    ...scanPackageLifecycleScripts(targetDir),
+    ...scanSuspiciousDependencies(targetDir),
+  ]) {
     findings.push(sf);
     if (sf.level === 'critical') {
       status = 'failed';

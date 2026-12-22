@@ -3,6 +3,7 @@ import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import {
   buildDeepAuditPromptPlan,
   clampBatchSize,
+  normalizeAiProfile,
   parseTokenBudget,
   writeDeepAuditPromptFiles,
 } from './deep-audit.js';
@@ -106,6 +107,10 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
                     type: 'string',
                     description: 'Path absolut direktori proyek target.',
                   },
+                  aiProfile: {
+                    type: 'string',
+                    description: 'Opsional: profil kemampuan model AI ("full" | "limited" | "minimal").',
+                  },
                   batchSize: {
                     type: 'number',
                     description: 'Opsional: maks jumlah file hotspot per batch (5-50, default 10).',
@@ -180,13 +185,15 @@ async function handleRequest(req: JsonRpcRequest, mode: TransportMode): Promise<
 
       if (toolName === 'scrdev_autofix_prompt') {
         const report = await runSecurityAudit(projectPath);
+        const aiProfile = typeof toolArgs.aiProfile === 'string' ? normalizeAiProfile(toolArgs.aiProfile) : undefined;
         const batchSize =
-          typeof toolArgs.batchSize === 'number' ? clampBatchSize(toolArgs.batchSize) : 10;
+          typeof toolArgs.batchSize === 'number' ? clampBatchSize(toolArgs.batchSize) : undefined;
         const tokenBudget =
           typeof toolArgs.tokenBudget === 'string' || typeof toolArgs.tokenBudget === 'number'
             ? parseTokenBudget(toolArgs.tokenBudget)
-            : 100_000;
+            : undefined;
         const plan = buildDeepAuditPromptPlan(report, {
+          aiProfile,
           batchSize,
           tokenBudget,
           promptsDirRel: 'scrdev-prompts',

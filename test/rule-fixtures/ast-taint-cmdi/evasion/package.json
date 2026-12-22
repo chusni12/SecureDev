@@ -1,0 +1,1 @@
+{"name":"ast-cmdi-ev","dependencies":{"express":"^5.0.0"},"scripts":{"build":"echo ok"}}

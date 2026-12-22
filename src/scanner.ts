@@ -133,7 +133,7 @@ export async function runSecurityAudit(
       const normalizedFinding = normalizedFile ? { ...f, file: normalizedFile } : f;
       const dedupKey =
         normalizedFinding.file || normalizedFinding.line
-          ? `${normalizedFinding.ruleId || normalizedFinding.id}::${normalizedFinding.file || ''}::${normalizedFinding.line || 0}`
+          ? `${normalizedFinding.ruleId || normalizedFinding.id}::${normalizedFinding.file || ''}::${normalizedFinding.line || 0}::${normalizedFinding.column || 0}`
           : normalizedFinding.id;
       if (seenKeys.has(dedupKey)) continue;
       seenKeys.add(dedupKey);
@@ -184,5 +184,9 @@ export async function runSecurityAudit(
   return applySuppressionsAndBaseline(normalizedReport, {
     ignoreFile: options.ignoreFile,
     baselineFile: options.baselineFile,
+    allowWildcardIgnore: options.allowWildcardIgnore,
+    noIgnore: options.noIgnore,
+    strictCi: options.strictCi,
+    baseRef: options.baseRef,
   });
 }

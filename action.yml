@@ -28,6 +28,14 @@ inputs:
     description: 'Skip package manager CVE audit (true/false)'
     required: false
     default: 'false'
+  strict-ci:
+    description: 'Read .scrdevignore only from trusted base ref origin/main so PRs cannot self-suppress (true/false)'
+    required: false
+    default: 'false'
+  no-ignore:
+    description: 'Disable .scrdevignore suppressions entirely (true/false)'
+    required: false
+    default: 'false'
   comment-pr:
     description: 'Post a PR summary comment when running on pull_request (requires pull-requests: write)'
     required: false
@@ -68,6 +76,12 @@ runs:
         fi
         if [ "${{ inputs.skip-deps }}" = "true" ]; then
           ARGS+=(--skip-deps)
+        fi
+        if [ "${{ inputs.strict-ci }}" = "true" ]; then
+          ARGS+=(--strict-ci)
+        fi
+        if [ "${{ inputs.no-ignore }}" = "true" ]; then
+          ARGS+=(--no-ignore)
         fi
         if [ -n "${{ inputs.fail-on }}" ]; then
           ARGS+=(--fail-on "${{ inputs.fail-on }}")

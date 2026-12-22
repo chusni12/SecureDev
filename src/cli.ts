@@ -9,7 +9,9 @@ import {
 } from './formatters.js';
 import {
   buildDeepAuditPromptPlan,
+  checkAiReport,
   clampBatchSize,
+  normalizeAiProfile,
   parseTokenBudget,
   writeDeepAuditPromptFiles,
 } from './deep-audit.js';
@@ -38,6 +40,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     'detect',
     'sbom',
     'verify',
+    'check-ai-report',
     'serve',
     'mcp',
     'menu',
@@ -101,9 +104,11 @@ Penggunaan:
   scrdev detect [path] [--json] Mendeteksi stack DB/ORM/Cloud/Framework proyek secara cepat
   scrdev sbom [path] [--out <file>]
                                 Menghasilkan SBOM CycloneDX v1.5 JSON
-  scrdev verify [--url https://...] [--path <dir>] [--cloud] [--json]
-                                Verifikasi live HTTP headers, CORS, file exposure & cloud drift (read-only)
-  scrdev serve [--port 4050] [--path <dir>]
+  scrdev verify [--url https://...] [--path <dir>] [--cloud] [--rls-sandbox] [--json]
+                                Verifikasi live HTTP headers, CORS, file exposure, cloud drift & RLS sandbox Postgres (read-only)
+  scrdev check-ai-report <laporan.json> [--path <dir>] [--json]
+                                Memvalidasi laporan audit JSON dari AI secara deterministik (anti-halusinasi bukti)
+  scrdev serve [--port 4050] [--path <dir>] [--allow-path <d1,d2>]
                                 Menyalakan Web Dashboard & REST API (/api/security/audit)
   scrdev mcp                    Menjalankan MCP JSON-RPC stdio server
   scrdev --version              Menampilkan versi CLI
@@ -112,6 +117,8 @@ Opsi 'scan':
   --json                        Cetak laporan JSON lengkap ke stdout
   --sarif [file]                Ekspor / cetak laporan format SARIF v2.1.0 (GitHub Code Scanning)
   --prompt                      Cetak prompt Auto-Fix & Deep-Audit AI (otomatis split multi-part jika besar)
+  --ai-profile <profil>         Profil model AI untuk --prompt (full | limited | minimal)
+  --resume <laporan.json>       Lanjutkan prompt dari file laporan AI sebelumnya (lewati reviewed)
   --batch-size <5-50>           Maks file hotspot per batch ruang kode untuk --prompt (default: 10)
   --token-budget <100k|200k>    Budget konteks token AI per part untuk --prompt (default: 100k)
   --prompts-dir <dir>           Folder tujuan simpan file multi-part .md (default: <project>/scrdev-prompts)
@@ -122,7 +129,11 @@ Opsi 'scan':
   --skip-deps                   Lewati audit CVE dependensi
   --skip-git-fetch              Lewati git fetch origin
   --skip-git-history            Lewati pemindaian secret di riwayat commit Git
+  --history-depth <n>           Batas commit pada scan riwayat Git (default: 80)
   --ignore-file <file>          Path file .scrdevignore kustom (JSON/YAML dengan reason & expires)
+  --allow-wildcard-ignore       Izinkan ruleId: '*' pada .scrdevignore (tidak disarankan)
+  --no-ignore                   Abaikan semua entri .scrdevignore pada pemindaian ini
+  --strict-ci                   Baca .scrdevignore dari ref dasar tepercaya (git origin/main)
   --baseline <file.json>        Filter temuan agar hanya melaporkan temuan baru dibanding baseline
   --save-baseline <file.json>   Simpan temuan saat ini sebagai file baseline JSON
   --fail-on <severity>          Exit code 1 bila ada temuan >= ambang (low|medium|high|critical)
@@ -166,7 +177,11 @@ async function main(): Promise<void> {
     const portRaw = typeof flags.port === 'string' ? parseInt(flags.port, 10) : 4050;
     const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 4050;
     const targetPath = typeof flags.path === 'string' ? flags.path : positionals[0] || process.cwd();
-    startSecurityServer({ port, defaultPath: targetPath });
+    const allowPaths =
+      typeof flags['allow-path'] === 'string'
+        ? flags['allow-path'].split(',').map((p) => p.trim()).filter(Boolean)
+        : undefined;
+    startSecurityServer({ port, defaultPath: targetPath, allowPaths });
     return;
   }
 
@@ -187,6 +202,29 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === 'check-ai-report') {
+    const reportArg = positionals[0] || (typeof flags.report === 'string' ? flags.report : '');
+    if (!reportArg) {
+      console.error('[ScrDev Error] Gunakan: scrdev check-ai-report <laporan.json> [--path <dir>]');
+      process.exit(1);
+    }
+    const projectPath = typeof flags.path === 'string' ? flags.path : process.cwd();
+    const profile = typeof flags.profile === 'string' ? normalizeAiProfile(flags.profile) : undefined;
+    const res = checkAiReport(reportArg, { projectPath, profile });
+    if (flags.json === true) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.valid) {
+      console.log(
+        `VALID: Laporan AI lulus validasi deterministik (${res.checkedFindings} findings, ${res.reviewedCount} reviewed, ${res.skippedCount} skipped).`
+      );
+    } else {
+      console.error(`INVALID: Laporan AI gagal validasi (${res.errors.length} pelanggaran):`);
+      for (const e of res.errors) console.error(`  - ${e}`);
+    }
+    if (!res.valid) process.exit(1);
+    return;
+  }
+
   if (command === 'verify') {
     const url = typeof flags.url === 'string' ? flags.url : undefined;
     const targetPath =
@@ -201,6 +239,7 @@ async function main(): Promise<void> {
       url: effectiveUrl,
       projectPath: targetPath,
       checkCloud: flags.cloud === true,
+      rlsSandbox: flags['rls-sandbox'] === true,
     });
     if (flags.json === true) {
       console.log(JSON.stringify(verifyReport, null, 2));
@@ -261,9 +300,14 @@ async function main(): Promise<void> {
     skipDeps: flags['skip-deps'] === true,
     skipGitFetch: flags['skip-git-fetch'] === true,
     skipGitHistory: flags['skip-git-history'] === true,
+    historyDepth: typeof flags['history-depth'] === 'string' ? parseInt(flags['history-depth'], 10) : undefined,
     ignoreFile,
     // Do not filter against baseline if --save-baseline is generating a fresh snapshot
     baselineFile: saveBaseline ? undefined : baselineFile,
+    allowWildcardIgnore: flags['allow-wildcard-ignore'] === true,
+    noIgnore: flags['no-ignore'] === true,
+    strictCi: flags['strict-ci'] === true,
+    baseRef: typeof flags['base-ref'] === 'string' ? flags['base-ref'] : undefined,
   });
 
   if (saveBaseline) {
@@ -298,23 +342,27 @@ async function main(): Promise<void> {
   } else if (flags.json === true) {
     printedOutput = JSON.stringify(report, null, 2);
   } else if (flags.prompt === true) {
+    const aiProfile = typeof flags['ai-profile'] === 'string' ? normalizeAiProfile(flags['ai-profile']) : undefined;
     const batchSize =
       typeof flags['batch-size'] === 'string'
         ? clampBatchSize(parseInt(flags['batch-size'].replace(/^\//, ''), 10))
-        : 10;
+        : undefined;
     const tokenBudget =
-      typeof flags['token-budget'] === 'string'
+      typeof flags['token-budget'] === 'string' || typeof flags['token-budget'] === 'number'
         ? parseTokenBudget(flags['token-budget'])
-        : 100_000;
+        : undefined;
     const customPromptsDir =
       typeof flags['prompts-dir'] === 'string' ? path.resolve(flags['prompts-dir']) : null;
     const promptsDirAbs = customPromptsDir || path.join(report.projectPath, 'scrdev-prompts');
     const promptsDirRel = path.relative(report.projectPath, promptsDirAbs) || 'scrdev-prompts';
+    const resumeReportPath = typeof flags.resume === 'string' ? path.resolve(flags.resume) : undefined;
 
     const plan = buildDeepAuditPromptPlan(report, {
+      aiProfile,
       batchSize,
       tokenBudget,
       promptsDirRel,
+      resumeReportPath,
     });
 
     if (plan.parts.length > 1 || customPromptsDir) {

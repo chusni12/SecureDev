@@ -1,6 +1,6 @@
 {
   "name": "scrdev",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "ScrDev — Universal Multi-Database, Cloud, AST & Compliance Static/Dynamic Security Scanner (CLI, Web Dashboard, MCP Server, SARIF & SBOM)",
   "author": "chusni12 <silverquen12@gmail.com> (https://github.com/chusni12/SecureDev)",
   "license": "Apache-2.0",
@@ -47,7 +47,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test test/scrdev.test.mjs test/rule-fixtures.test.mjs test/phase2-ci.test.mjs test/phase3-analysis.test.mjs",
+    "test": "npm run typecheck && npm run build && node --test test/scrdev.test.mjs test/rule-fixtures.test.mjs test/phase2-ci.test.mjs test/phase3-analysis.test.mjs test/hardening-v301.test.mjs",
     "scan": "node ./bin/scrdev.js scan",
     "detect": "node ./bin/scrdev.js detect",
     "serve": "node ./bin/scrdev.js serve",

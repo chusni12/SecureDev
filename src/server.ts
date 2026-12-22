@@ -1,14 +1,16 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { detectProjectStack, runSecurityAudit } from './scanner.js';
 import { SCRDEV_VERSION } from './utils.js';
 
-function renderDashboardHtml(defaultPath: string): string {
+function renderDashboardHtml(defaultPath: string, authToken: string, scriptNonce: string): string {
   const escapedDefault = defaultPath
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+  const escapedToken = JSON.stringify(authToken);
 
   return `<!DOCTYPE html>
 <html lang="id">
@@ -182,7 +184,8 @@ function renderDashboardHtml(defaultPath: string): string {
     </div>
     <div id="inspector" class="right">Pilih temuan untuk melihat detail dan rekomendasi perbaikan.</div>
   </div>
-  <script>
+  <script nonce="${scriptNonce}">
+    const SCRDEV_AUTH_TOKEN = ${escapedToken};
     let currentReport = null;
     let selectedPillar = 'all';
     let selectedFinding = null;
@@ -198,7 +201,9 @@ function renderDashboardHtml(defaultPath: string): string {
       btn.textContent = 'Memindai...';
       document.getElementById('summaryBar').textContent = 'Memindai ' + projectPath + '...';
       try {
-        const res = await fetch('/api/security/audit?projectPath=' + encodeURIComponent(projectPath));
+        const res = await fetch('/api/security/audit?projectPath=' + encodeURIComponent(projectPath), {
+          headers: { Authorization: 'Bearer ' + SCRDEV_AUTH_TOKEN },
+        });
         const data = await res.json();
         if (!data.success) throw new Error(data.error || 'Audit gagal');
         currentReport = data.report;
@@ -297,11 +302,92 @@ function renderDashboardHtml(defaultPath: string): string {
 </html>`;
 }
 
-export function startSecurityServer(options: { port: number; defaultPath: string }): http.Server {
+function isPathWithinAllowedRoots(candidate: string, allowedRoots: string[]): boolean {
+  const resolved = path.resolve(candidate);
+  return allowedRoots.some((root) => {
+    const normRoot = path.resolve(root);
+    return resolved === normRoot || resolved.startsWith(normRoot + path.sep);
+  });
+}
+
+function isValidLocalHostHeader(hostHeader: string | undefined, expectedPort: number): boolean {
+  if (!hostHeader) return false;
+  const match = /^([^:]+)(?::(\d+))?$/.exec(hostHeader.trim().toLowerCase());
+  if (!match) return false;
+  const hostname = match[1];
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
+  if (expectedPort > 0 && match[2] !== undefined && Number(match[2]) !== expectedPort) return false;
+  return true;
+}
+
+function isValidLocalOrigin(originHeader: string | undefined, expectedPort: number): boolean {
+  if (!originHeader) return true;
+  try {
+    const u = new URL(originHeader);
+    if (u.protocol !== 'http:') return false;
+    if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return false;
+    if (expectedPort > 0 && u.port && Number(u.port) !== expectedPort) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export type ScrDevHttpServer = http.Server & { authToken: string };
+
+export function startSecurityServer(options: {
+  port: number;
+  defaultPath: string;
+  allowPaths?: string[];
+  quiet?: boolean;
+}): ScrDevHttpServer {
   const defaultPath = path.resolve(options.defaultPath || process.cwd());
+  const allowedRoots = [
+    defaultPath,
+    ...(options.allowPaths || []).map((p) => path.resolve(p)),
+  ];
+  const authToken = crypto.randomBytes(24).toString('hex');
+  const authBuf = Buffer.from(authToken);
+
+  const checkToken = (req: http.IncomingMessage): boolean => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const altHeader = typeof req.headers['x-scrdev-token'] === 'string' ? req.headers['x-scrdev-token'].trim() : '';
+    const provided = bearer || altHeader;
+    if (!provided) return false;
+    const provBuf = Buffer.from(provided);
+    return provBuf.length === authBuf.length && crypto.timingSafeEqual(provBuf, authBuf);
+  };
 
   const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${options.port}`);
+    const boundAddress = server.address();
+    const activePort =
+      typeof boundAddress === 'object' && boundAddress ? boundAddress.port : options.port;
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    if (
+      !isValidLocalHostHeader(req.headers.host, activePort) ||
+      !isValidLocalOrigin(typeof req.headers.origin === 'string' ? req.headers.origin : undefined, activePort)
+    ) {
+      res.statusCode = 403;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end(JSON.stringify({ success: false, error: 'Host atau Origin tidak diizinkan (anti DNS-rebinding).' }));
+      return;
+    }
+
+    const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${activePort || options.port}`);
+
+    if (reqUrl.pathname.startsWith('/api/')) {
+      if (!checkToken(req)) {
+        res.statusCode = 401;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify({ success: false, error: 'Autentikasi token lokal diperlukan.' }));
+        return;
+      }
+    }
 
     if (reqUrl.pathname === '/api/security/audit' && req.method === 'GET') {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -310,6 +396,11 @@ export function startSecurityServer(options: { port: number; defaultPath: string
 
       try {
         const rawProjectPath = reqUrl.searchParams.get('projectPath') || defaultPath;
+        if (!isPathWithinAllowedRoots(rawProjectPath, allowedRoots)) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ success: false, error: 'Akses path proyek di luar batas yang diizinkan (--allow-path).' }));
+          return;
+        }
         const skipDeps = reqUrl.searchParams.get('skipDeps') === 'true';
         const skipGitFetch = reqUrl.searchParams.get('skipGitFetch') === 'true';
         const report = await runSecurityAudit(rawProjectPath, { skipDeps, skipGitFetch });
@@ -327,6 +418,11 @@ export function startSecurityServer(options: { port: number; defaultPath: string
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       try {
         const rawProjectPath = reqUrl.searchParams.get('projectPath') || defaultPath;
+        if (!isPathWithinAllowedRoots(rawProjectPath, allowedRoots)) {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ success: false, error: 'Akses path proyek di luar batas yang diizinkan.' }));
+          return;
+        }
         const stack = detectProjectStack(path.resolve(rawProjectPath));
         res.statusCode = 200;
         res.end(JSON.stringify({ success: true, stack }));
@@ -339,22 +435,31 @@ export function startSecurityServer(options: { port: number; defaultPath: string
     }
 
     if (reqUrl.pathname === '/' && req.method === 'GET') {
+      const nonce = crypto.randomBytes(16).toString('hex');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader(
+        'Content-Security-Policy',
+        `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'`
+      );
       res.statusCode = 200;
-      res.end(renderDashboardHtml(defaultPath));
+      res.end(renderDashboardHtml(defaultPath, authToken, nonce));
       return;
     }
 
     res.statusCode = 404;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.end(JSON.stringify({ success: false, error: 'Endpoint tidak ditemukan' }));
-  });
+  }) as ScrDevHttpServer;
+
+  server.authToken = authToken;
 
   server.listen(options.port, '127.0.0.1', () => {
-    console.log(`ScrDev v${SCRDEV_VERSION} Web Dashboard & API aktif di http://127.0.0.1:${options.port}`);
-    console.log(
-      `Endpoint Audit JSON: http://127.0.0.1:${options.port}/api/security/audit?projectPath=${encodeURIComponent(defaultPath)}`
-    );
+    if (!options.quiet) {
+      const addr = server.address();
+      const listenPort = typeof addr === 'object' && addr ? addr.port : options.port;
+      console.log(`ScrDev v${SCRDEV_VERSION} Web Dashboard & API aktif di http://127.0.0.1:${listenPort}`);
+      console.log(`Token Sesi API : ${authToken}`);
+    }
   });
 
   return server;

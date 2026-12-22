@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { SecurityFinding } from '../../types.js';
 import type { SubScannerResult } from './supabase.js';
@@ -15,7 +15,7 @@ import {
   walkFiles,
 } from '../../utils.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const SENSITIVE_VAR_KEY_REGEX =
   /(?:SECRET|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|PASSWD|SERVICE_ROLE|SERVER_KEY|DATABASE_URL|MONGO(?:DB)?_URI|REDIS_URL|JWT_SECRET|WEBHOOK_SECRET|ENCRYPTION_KEY|R2_SECRET)/i;
@@ -113,7 +113,10 @@ export async function scanCloudflare(targetDir: string): Promise<SubScannerResul
 
   // 2. Check if .dev.vars is tracked in git
   try {
-    const tracked = await execAsync('git ls-files .dev.vars "**/.dev.vars"', { cwd: targetDir, timeout: 3000 });
+    const tracked = await execFileAsync('git', ['ls-files', '--', '.dev.vars', '**/.dev.vars'], {
+      cwd: targetDir,
+      timeout: 3000,
+    });
     const trackedFiles = tracked.stdout.trim().split(/\r?\n/).filter(Boolean);
     for (const tf of trackedFiles) {
       findings.push({

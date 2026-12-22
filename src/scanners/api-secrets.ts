@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   SecurityFinding,
@@ -24,8 +24,9 @@ import {
 import { scanAstTaintFlows } from './ast-taint.js';
 import { scanEndpointSecurityMatrix } from './endpoint-matrix.js';
 import { scanGitHistorySecrets } from './supply-chain.js';
+import { auditAiEraSecurity } from './ai-security.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 interface SecretPattern {
   id: string;
@@ -229,7 +230,7 @@ function isLikelyClientFile(relFile: string, stack: StackProfile): boolean {
 export async function auditApiSecrets(
   targetDir: string,
   stack: StackProfile,
-  options: { skipGitHistory?: boolean } = {}
+  options: { skipGitHistory?: boolean; historyDepth?: number } = {}
 ): Promise<SecurityPillarResult> {
   const startTime = Date.now();
   const findings: SecurityFinding[] = [];
@@ -992,7 +993,10 @@ export async function auditApiSecrets(
   // 6. .env* Git-Tracking & Credential Audit
   const envFilesToScan = ['.env', '.env.local', '.env.production', '.env.staging', '.env.development'];
   try {
-    const gitTracked = await execAsync(`git ls-files ${envFilesToScan.join(' ')}`, { cwd: targetDir, timeout: 3000 });
+    const gitTracked = await execFileAsync('git', ['ls-files', '--', ...envFilesToScan], {
+      cwd: targetDir,
+      timeout: 3000,
+    });
     if (gitTracked.stdout && gitTracked.stdout.trim().length > 0) {
       const trackedList = gitTracked.stdout.trim().split(/\r?\n/).filter(Boolean);
       for (const trackedEnv of trackedList) {
@@ -1427,8 +1431,11 @@ export async function auditApiSecrets(
   // Run AST Dataflow Taint Engine, Endpoint Security Matrix & Git History Secret Scanner
   const extraFindings: SecurityFinding[] = [
     ...(await scanAstTaintFlows(targetDir)),
+    ...(await auditAiEraSecurity(targetDir)),
     ...scanEndpointSecurityMatrix(targetDir),
-    ...(options.skipGitHistory ? [] : await scanGitHistorySecrets(targetDir)),
+    ...(options.skipGitHistory
+      ? []
+      : await scanGitHistorySecrets(targetDir, { historyDepth: options.historyDepth })),
   ];
   for (const ef of extraFindings) {
     pushUniqueFinding(ef);

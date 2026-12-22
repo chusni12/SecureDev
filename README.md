@@ -8,7 +8,7 @@ Dilengkapi **Auto-Stack Detection**, ScrDev otomatis mengenali database, ORM, pl
 ![ScrDev CLI Preview](./docs/preview-cli.png)
 -->
 
-## Fitur Utama (v3.0.0)
+## Fitur Utama (v3.0.1)
 
 * **Multi-Stack Static Audit:** Cakupan 9 ekosistem (Supabase/PostgreSQL, MongoDB, Cloudflare, Firebase, SQL/ORM, Redis, AWS/Docker/Terraform, Web SAST, hingga CVE & *Stack Freshness*).
 * **AST Dataflow Taint Engine:** Melacak aliran input request berbahaya ke *sink* kritis (`exec`, `eval`, `fetch` SSRF, *filesystem traversal*) menggunakan `typescript` Compiler API.
@@ -60,3 +60,23 @@ cd SecureDev
 npm install
 npm run build
 npm link
+```
+
+## Pembaruan & Perubahan Perilaku Penting (v3.0.1)
+
+* **Eliminasi OS Command Injection pada Scanner Git (`CWE-78`):** Seluruh eksekusi `git` sekarang memakai `execFile` dengan argumen array + validasi SHA/ref ketat tanpa interpolasi shell.
+* **AST Dataflow Engine Diperkuat (Anti-Evasion & Lintas File):**
+  * Komentar, literal string, dan fungsi guard kosong/pass-through atau tidak pernah dipanggil tidak lagi mematikan deteksi SSRF & Path Traversal.
+  * ID temuan AST kini menyertakan path lengkap, baris, dan kolom (`<rule>-<relPath>-<line>-<col>`) agar berkas bernama sama (mis. `supabase/functions/*/index.ts`) dan multi-sink pada baris sama tidak bertabrakan. *(Perhatian: entri `.scrdevignore` yang memakai `id` AST lama perlu disesuaikan ke ID baru atau `ruleId`.)*
+  * Mendukung taint lintas file pada relative import, destrukturisasi bersarang, `req.cookies`, `headers.get()`, `formData()`, serta `process.env` ke `eval`/`exec`.
+* **Pengetatan `.scrdevignore` & Mode CI Ketat:**
+  * Wildcard `ruleId: "*"` dan pola terlalu pendek **ditolak secara default** dengan peringatan `suppression-invalid` (hanya diizinkan bila menjalankan `--allow-wildcard-ignore`).
+  * Field `reason` kini **wajib**, suppression temuan `critical` wajib menyertakan `expires: YYYY-MM-DD`, dan nilai `expires` yang tidak berformat `YYYY-MM-DD` dianggap **sudah kedaluwarsa** (`suppression-expired`).
+  * Tersedia flag `--no-ignore` (abaikan seluruh `.scrdevignore`) dan `--strict-ci` (baca `.scrdevignore` hanya dari ref tepercaya `origin/main` agar PR tidak mem-bypass aturan sendiri).
+* **Deteksi Ancaman Era AI & Supply Chain:** Karakter Unicode tersembunyi (Bidi/zero-width/tag), konfigurasi agent/MCP (`CLAUDE.md`, `.cursorrules`, `.mcp.json`, hook `curl | sh`, `Bash(*)`), payload terobfuskasi (`atob`/`fromCharCode`/`Buffer.from`), prompt injection pada komentar/dokumen, guard keamanan palsu/kosong, dependensi typosquat/floating/non-lockfile, serta batas `<untrusted_repo_evidence>` pada generator prompt AI (`deep-audit.ts`).
+* **Pengerasan Playbook AI & Anti-Halusinasi (`2.6`):** Mendukung profil `--ai-profile full|limited|minimal`, `ATURAN INTI` di awal dan akhir tiap batch mandiri, format keluaran JSON wajib + protokol berhenti (`--resume <laporan.json>`), serta validator deterministik **`scrdev check-ai-report <laporan.json> --path <dir>`** yang memverifikasi eksistensi file/baris, kecocokan kutipan kode (`bukti`), kelengkapan cakupan hotspot, dan konsistensi kesimpulan.
+* **Keamanan Dashboard Lokal (`scrdev serve`) & Prioritisasi Risiko:** Server HTTP lokal kini memvalidasi header `Host`/`Origin` (anti DNS-rebinding), mewajibkan token sesi per proses, membatasi `projectPath` dengan `--allow-path`, menyertakan `riskScore` deterministik per temuan, dan opsi `scrdev verify --rls-sandbox` (Postgres lokal via Docker).
+
+## Batasan Scanner
+
+ScrDev adalah scanner keamanan statis berbasis **aturan deterministik, AST intra/lintas-file, dan heuristik**. Kode yang sengaja disamarkan berat atau alur runtime kompleks lintas layanan dapat menghindari analisis statis, dan **status `PASSED` / skor `100/100` bukan jaminan bebas celah 100%**. Kelulusan akhir CI/CD harus dikombinasikan dengan *code review* serta eksekusi tes/sandbox deterministik.
