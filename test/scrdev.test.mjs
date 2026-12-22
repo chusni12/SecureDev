@@ -337,7 +337,7 @@ test('CLI detect/scan and MCP stdio server respond properly', () => {
 
   const ver = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf-8' });
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '3.0.0');
+  assert.equal(ver.stdout.trim(), '3.0.1');
 
   const detect = spawnSync(process.execPath, [cliPath, 'detect', rootDir, '--json'], { encoding: 'utf-8' });
   assert.equal(detect.status, 0);

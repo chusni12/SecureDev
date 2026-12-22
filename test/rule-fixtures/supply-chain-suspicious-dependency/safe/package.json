@@ -1,0 +1,1 @@
+{"name":"typo-fx","dependencies":{"lodash":"^4.17.21"},"scripts":{"build":"echo ok"}}

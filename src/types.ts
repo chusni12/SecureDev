@@ -144,6 +144,8 @@ export interface SecurityFinding {
   owasp?: string[];
   stackCategory?: RuleStackCategory;
   compliance?: string[];
+  riskScore?: number;
+  riskFactors?: string[];
 }
 
 export interface SuppressionEntry {
@@ -227,6 +229,13 @@ export interface SecurityAuditReport {
   suppressedCount?: number;
   expiredSuppressions?: number;
   baselinedCount?: number;
+  suppressedDetails?: Array<{
+    ruleId: string;
+    file?: string;
+    reason?: string;
+    expires?: string;
+    title?: string;
+  }>;
   complianceSummary?: ComplianceControlSummary[];
   gitSync?: SecurityGitSyncInfo;
 }
@@ -236,8 +245,13 @@ export interface SecurityScanOptions {
   skipDeps?: boolean;
   skipGitFetch?: boolean;
   skipGitHistory?: boolean;
+  historyDepth?: number;
   ignoreFile?: string;
   baselineFile?: string;
+  allowWildcardIgnore?: boolean;
+  noIgnore?: boolean;
+  strictCi?: boolean;
+  baseRef?: string;
 }
 
 export interface LiveVerifyCheckResult {

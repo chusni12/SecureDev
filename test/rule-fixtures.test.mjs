@@ -101,6 +101,23 @@ test('Per-rule fixtures (vulnerable triggers rule + SARIF metadata; safe passes 
         `safe/ fixture for "${ruleId}" had unexpected warnings/criticals: ${JSON.stringify(safeActionable, null, 2)}`
       );
       assert.equal(safeReport.overallScore, 100);
+
+      // Verify optional evasion/ fixture STILL triggers ruleId despite obfuscation/aliases/comments
+      const evasionDir = path.join(FIXTURES_DIR, ruleId, 'evasion');
+      if (fs.existsSync(evasionDir)) {
+        const evasionReport = await runSecurityAudit(evasionDir, {
+          skipDeps: true,
+          skipGitFetch: true,
+          skipGitHistory: true,
+        });
+        const evasionFindings = evasionReport.pillars
+          .flatMap((p) => p.findings)
+          .filter((f) => f.level !== 'info');
+        assert.ok(
+          evasionFindings.some((f) => f.ruleId === ruleId),
+          `Evasion bypass: evasion/ fixture for "${ruleId}" evaded detection`
+        );
+      }
     });
   }
 });

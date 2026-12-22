@@ -101,8 +101,8 @@ Penggunaan:
   scrdev detect [path] [--json] Mendeteksi stack DB/ORM/Cloud/Framework proyek secara cepat
   scrdev sbom [path] [--out <file>]
                                 Menghasilkan SBOM CycloneDX v1.5 JSON
-  scrdev verify [--url https://...] [--path <dir>] [--cloud] [--json]
-                                Verifikasi live HTTP headers, CORS, file exposure & cloud drift (read-only)
+  scrdev verify [--url https://...] [--path <dir>] [--cloud] [--rls-sandbox] [--json]
+                                Verifikasi live HTTP headers, CORS, file exposure, cloud drift & RLS sandbox Postgres (read-only)
   scrdev serve [--port 4050] [--path <dir>]
                                 Menyalakan Web Dashboard & REST API (/api/security/audit)
   scrdev mcp                    Menjalankan MCP JSON-RPC stdio server
@@ -122,7 +122,11 @@ Opsi 'scan':
   --skip-deps                   Lewati audit CVE dependensi
   --skip-git-fetch              Lewati git fetch origin
   --skip-git-history            Lewati pemindaian secret di riwayat commit Git
+  --history-depth <n>           Batas commit pada scan riwayat Git (default: 80)
   --ignore-file <file>          Path file .scrdevignore kustom (JSON/YAML dengan reason & expires)
+  --allow-wildcard-ignore       Izinkan ruleId: '*' pada .scrdevignore (tidak disarankan)
+  --no-ignore                   Abaikan semua entri .scrdevignore pada pemindaian ini
+  --strict-ci                   Baca .scrdevignore dari ref dasar tepercaya (git origin/main)
   --baseline <file.json>        Filter temuan agar hanya melaporkan temuan baru dibanding baseline
   --save-baseline <file.json>   Simpan temuan saat ini sebagai file baseline JSON
   --fail-on <severity>          Exit code 1 bila ada temuan >= ambang (low|medium|high|critical)
@@ -166,7 +170,11 @@ async function main(): Promise<void> {
     const portRaw = typeof flags.port === 'string' ? parseInt(flags.port, 10) : 4050;
     const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 4050;
     const targetPath = typeof flags.path === 'string' ? flags.path : positionals[0] || process.cwd();
-    startSecurityServer({ port, defaultPath: targetPath });
+    const allowPaths =
+      typeof flags['allow-path'] === 'string'
+        ? flags['allow-path'].split(',').map((p) => p.trim()).filter(Boolean)
+        : undefined;
+    startSecurityServer({ port, defaultPath: targetPath, allowPaths });
     return;
   }
 
@@ -201,6 +209,7 @@ async function main(): Promise<void> {
       url: effectiveUrl,
       projectPath: targetPath,
       checkCloud: flags.cloud === true,
+      rlsSandbox: flags['rls-sandbox'] === true,
     });
     if (flags.json === true) {
       console.log(JSON.stringify(verifyReport, null, 2));
@@ -261,9 +270,14 @@ async function main(): Promise<void> {
     skipDeps: flags['skip-deps'] === true,
     skipGitFetch: flags['skip-git-fetch'] === true,
     skipGitHistory: flags['skip-git-history'] === true,
+    historyDepth: typeof flags['history-depth'] === 'string' ? parseInt(flags['history-depth'], 10) : undefined,
     ignoreFile,
     // Do not filter against baseline if --save-baseline is generating a fresh snapshot
     baselineFile: saveBaseline ? undefined : baselineFile,
+    allowWildcardIgnore: flags['allow-wildcard-ignore'] === true,
+    noIgnore: flags['no-ignore'] === true,
+    strictCi: flags['strict-ci'] === true,
+    baseRef: typeof flags['base-ref'] === 'string' ? flags['base-ref'] : undefined,
   });
 
   if (saveBaseline) {

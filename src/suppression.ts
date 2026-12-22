@@ -4,6 +4,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import type {
   BaselineEntry,
   BaselineFile,
@@ -21,6 +22,9 @@ const SEVERITY_RANK: Record<RuleSeverity, number> = {
   high: 3,
   critical: 4,
 };
+
+const STRICT_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const SAFE_GIT_REF_REGEX = /^[a-zA-Z0-9._/-]+$/;
 
 export function severityMeetsThreshold(
   severity: RuleSeverity | undefined,
@@ -100,8 +104,7 @@ export function parseScrdevIgnore(raw: string): SuppressionEntry[] {
               : typeof obj.expiry === 'string'
               ? obj.expiry.trim()
               : undefined,
-        }))
-        .filter((e) => Boolean(e.ruleId));
+        }));
     } catch {
       return [];
     }
@@ -112,9 +115,9 @@ export function parseScrdevIgnore(raw: string): SuppressionEntry[] {
   let current: Partial<SuppressionEntry> | null = null;
 
   const flush = () => {
-    if (current && current.ruleId) {
+    if (current) {
       entries.push({
-        ruleId: current.ruleId,
+        ruleId: (current.ruleId || '').trim(),
         path: current.path,
         reason: current.reason,
         expires: current.expires,
@@ -170,10 +173,53 @@ function assignIgnoreField(target: Partial<SuppressionEntry>, rawKey: string, ra
 
 function isEntryExpired(expires: string | undefined, nowDate: Date): boolean {
   if (!expires) return false;
-  if (!/^\d{4}-\d{2}-\d{2}/.test(expires)) return false;
-  const endOfDay = new Date(`${expires.slice(0, 10)}T23:59:59.999Z`);
-  if (Number.isNaN(endOfDay.getTime())) return false;
+  const m = STRICT_DATE_REGEX.exec(expires.trim());
+  if (!m) {
+    // Non-YYYY-MM-DD formats are treated as invalid/expired so suppressions cannot bypass expiry checks
+    return true;
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const endOfDay = new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999));
+  if (
+    Number.isNaN(endOfDay.getTime()) ||
+    endOfDay.getUTCFullYear() !== year ||
+    endOfDay.getUTCMonth() !== month - 1 ||
+    endOfDay.getUTCDate() !== day
+  ) {
+    return true;
+  }
   return nowDate.getTime() > endOfDay.getTime();
+}
+
+function matchesRuleSuppression(entryRuleId: string, f: SecurityFinding, allowWildcard: boolean): boolean {
+  if (entryRuleId === '*') return allowWildcard;
+  if (entryRuleId.length < 4) return false;
+  if (entryRuleId === f.ruleId || entryRuleId === f.id) return true;
+  if (entryRuleId.endsWith('-*') && entryRuleId.length >= 6) {
+    const prefix = entryRuleId.slice(0, -1);
+    return f.id.startsWith(prefix) || (typeof f.ruleId === 'string' && f.ruleId.startsWith(prefix));
+  }
+  return false;
+}
+
+function readStrictCiIgnoreFile(projectPath: string, customBaseRef?: string): string | null {
+  const candidates = customBaseRef ? [customBaseRef] : ['origin/main', 'main', 'origin/master', 'master'];
+  for (const ref of candidates) {
+    if (!SAFE_GIT_REF_REGEX.test(ref) || ref.startsWith('-') || ref.includes('..')) continue;
+    try {
+      const out = execFileSync('git', ['show', `${ref}:.scrdevignore`], {
+        cwd: projectPath,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (out && out.trim()) return out;
+    } catch {
+      // Try next base ref
+    }
+  }
+  return null;
 }
 
 export function computeFindingFingerprint(f: SecurityFinding): string {
@@ -224,52 +270,119 @@ export function loadBaselineFingerprints(baselinePath: string): Set<string> {
 }
 
 /**
- * Applies `.scrdevignore` suppressions (with expiry enforcement) and optional baseline filtering,
- * then recomputes pillar scores, summary counts, and overall report status cleanly.
+ * Applies `.scrdevignore` suppressions (with strict validation & expiry enforcement)
+ * and optional baseline filtering, then recomputes pillar scores and report status cleanly.
  */
 export function applySuppressionsAndBaseline(
   report: SecurityAuditReport,
-  options: { ignoreFile?: string; baselineFile?: string; now?: Date } = {}
+  options: {
+    ignoreFile?: string;
+    baselineFile?: string;
+    now?: Date;
+    allowWildcardIgnore?: boolean;
+    noIgnore?: boolean;
+    strictCi?: boolean;
+    baseRef?: string;
+  } = {}
 ): SecurityAuditReport {
+  if (options.noIgnore) {
+    return report;
+  }
+
   const ignorePath = options.ignoreFile
     ? path.resolve(options.ignoreFile)
     : path.join(report.projectPath, '.scrdevignore');
-  const rawIgnore = fs.existsSync(ignorePath) ? readFileSafe(ignorePath) : null;
+
+  const rawIgnore = options.strictCi
+    ? readStrictCiIgnoreFile(report.projectPath, options.baseRef)
+    : fs.existsSync(ignorePath)
+    ? readFileSafe(ignorePath)
+    : null;
   const parsedIgnores = rawIgnore ? parseScrdevIgnore(rawIgnore) : [];
 
+  const allowWildcard = Boolean(options.allowWildcardIgnore);
   const now = options.now || new Date();
   const activeIgnores: SuppressionEntry[] = [];
-  const expiredWarnings: SecurityFinding[] = [];
+  const suppressionWarnings: SecurityFinding[] = [];
+  let expiredCount = 0;
 
-  for (const entry of parsedIgnores) {
-    if (isEntryExpired(entry.expires, now)) {
-      expiredWarnings.push({
-        id: `suppression-expired-${entry.ruleId}`,
+  const ignoreRelPath = options.strictCi
+    ? `${options.baseRef || 'origin/main'}:.scrdevignore`
+    : path.relative(report.projectPath, ignorePath) || '.scrdevignore';
+
+  parsedIgnores.forEach((entry, idx) => {
+    const ruleId = (entry.ruleId || '').trim();
+    if (!ruleId || (ruleId === '*' && !allowWildcard) || (ruleId !== '*' && ruleId.length < 4)) {
+      suppressionWarnings.push({
+        id: `suppression-invalid-${idx + 1}`,
+        ruleId: 'suppression-invalid',
+        category: 'build-integrity',
+        provider: 'suppression',
+        cwe: 'CWE-693',
+        level: 'warning',
+        severity: 'medium',
+        title: `Entri .scrdevignore Ditolak (${ruleId || 'kosong'})`,
+        detail: `${ignoreRelPath} mendefinisikan pola suppression tidak valid (\`${ruleId || '<empty>'}\`). Wildcard \`*\` dan pola pendek (<4 karakter) ditolak secara default.`,
+        file: '.scrdevignore',
+        remediation: 'Gunakan ID rule spesifik (minimal 4 karakter) serta sertakan alasan dan tanggal kedaluwarsa.',
+      });
+      return;
+    }
+
+    if (!entry.reason || entry.reason.trim().length < 3) {
+      suppressionWarnings.push({
+        id: `suppression-invalid-reason-${ruleId}-${idx + 1}`,
+        ruleId: 'suppression-invalid',
+        category: 'build-integrity',
+        provider: 'suppression',
+        cwe: 'CWE-693',
+        level: 'warning',
+        severity: 'medium',
+        title: `Entri .scrdevignore '${ruleId}' Ditolak Karena Tanpa Alasan`,
+        detail: `${ignoreRelPath} menyembunyikan rule \`${ruleId}\` tanpa field \`reason\` yang jelas.`,
+        file: '.scrdevignore',
+        remediation: 'Wajib isi field `reason` untuk menjelaskan mitigasi sebelum suppression dapat aktif.',
+      });
+      return;
+    }
+
+    if (entry.expires !== undefined && isEntryExpired(entry.expires, now)) {
+      expiredCount++;
+      suppressionWarnings.push({
+        id: `suppression-expired-${ruleId}`,
         ruleId: 'suppression-expired',
         category: 'build-integrity',
         provider: 'suppression',
         level: 'warning',
         severity: 'medium',
-        title: `Suppression Kedaluwarsa untuk Rule '${entry.ruleId}' (.scrdevignore)`,
-        detail: `Aturan suppression untuk \`${entry.ruleId}\` (${entry.path || '*'}) telah kedaluwarsa pada ${entry.expires}. Perbaiki masalahnya atau tinjau ulang alasan suppression.`,
-        file: path.relative(report.projectPath, ignorePath) || '.scrdevignore',
-        remediation: 'Perbaiki temuan terkait dan hapus entri kedaluwarsa dari `.scrdevignore`.',
+        title: `Suppression Kedaluwarsa / Format Tanggal Tidak Valid untuk '${ruleId}' (.scrdevignore)`,
+        detail: `Aturan suppression untuk \`${ruleId}\` (${entry.path || '*'}) memiliki \`expires: ${entry.expires}\` yang sudah lewat atau tidak berformat YYYY-MM-DD.`,
+        file: '.scrdevignore',
+        remediation: 'Perbaiki temuan terkait atau perbarui tanggal `expires` berformat YYYY-MM-DD.',
       });
-    } else {
-      activeIgnores.push(entry);
+      return;
     }
-  }
+
+    activeIgnores.push(entry);
+  });
 
   const baselineFps = options.baselineFile
     ? loadBaselineFingerprints(path.resolve(options.baselineFile))
     : new Set<string>();
 
-  if (activeIgnores.length === 0 && expiredWarnings.length === 0 && baselineFps.size === 0) {
+  if (activeIgnores.length === 0 && suppressionWarnings.length === 0 && baselineFps.size === 0) {
     return report;
   }
 
   let suppressedCount = 0;
   let baselinedCount = 0;
+  const suppressedDetails: Array<{
+    ruleId: string;
+    file?: string;
+    reason?: string;
+    expires?: string;
+    title?: string;
+  }> = [];
 
   for (const pillar of report.pillars) {
     const kept: SecurityFinding[] = [];
@@ -280,15 +393,36 @@ export function applySuppressionsAndBaseline(
       }
 
       const matchedIgnore = activeIgnores.find(
-        (ig) =>
-          (ig.ruleId === '*' ||
-            ig.ruleId === f.ruleId ||
-            ig.ruleId === f.id ||
-            f.id.startsWith(ig.ruleId)) &&
-          matchGlobPath(f.file, ig.path)
+        (ig) => matchesRuleSuppression(ig.ruleId, f, allowWildcard) && matchGlobPath(f.file, ig.path)
       );
       if (matchedIgnore) {
+        const isCritical = severityMeetsThreshold(f.severity, f.level, 'critical');
+        if (isCritical && !matchedIgnore.expires) {
+          suppressionWarnings.push({
+            id: `suppression-invalid-critical-no-expiry-${matchedIgnore.ruleId}`,
+            ruleId: 'suppression-invalid',
+            category: 'build-integrity',
+            provider: 'suppression',
+            cwe: 'CWE-693',
+            level: 'warning',
+            severity: 'medium',
+            title: `Suppression Critical '${matchedIgnore.ruleId}' Ditolak Tanpa Tanggal Kedaluwarsa`,
+            detail: `Temuan critical \`${f.ruleId || f.id}\` pada ${f.file || '-'} wajib mencantumkan \`expires: YYYY-MM-DD\` di .scrdevignore.`,
+            file: '.scrdevignore',
+            remediation: 'Tambahkan `expires: YYYY-MM-DD` atau perbaiki celah critical terkait.',
+          });
+          kept.push(f);
+          continue;
+        }
+
         suppressedCount++;
+        suppressedDetails.push({
+          ruleId: f.ruleId || f.id,
+          file: f.file,
+          reason: matchedIgnore.reason,
+          expires: matchedIgnore.expires,
+          title: f.title,
+        });
         continue;
       }
 
@@ -300,8 +434,8 @@ export function applySuppressionsAndBaseline(
       kept.push(f);
     }
 
-    if (pillar.id === 'build-integrity' && expiredWarnings.length > 0) {
-      kept.push(...expiredWarnings);
+    if (pillar.id === 'build-integrity' && suppressionWarnings.length > 0) {
+      kept.push(...suppressionWarnings);
     }
 
     pillar.findings = kept;
@@ -357,8 +491,9 @@ export function applySuppressionsAndBaseline(
     overallScore,
     canDeploy: criticals === 0 && overallStatus !== 'failed',
     suppressedCount,
-    expiredSuppressions: expiredWarnings.length,
+    expiredSuppressions: expiredCount,
     baselinedCount,
+    ...(suppressedDetails.length > 0 ? { suppressedDetails } : {}),
     summary: {
       totalChecks,
       passedChecks,

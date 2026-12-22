@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import type { SecurityPillarId, SecurityPillarInput } from './types.js';
 
-export const SCRDEV_VERSION = '3.0.0';
+export const SCRDEV_VERSION = '3.0.1';
 export const SCRDEV_AUTHOR = 'chusni12';
 export const SCRDEV_LICENSE = 'Apache-2.0';
 export const SCRDEV_REPO_URL = 'https://github.com/chusni12/SecureDev';
@@ -197,6 +197,20 @@ export function getLineAndColumn(content: string, index: number): { line: number
     }
   }
   return { line, column: limit - lastNewline };
+}
+
+export function makeFindingId(
+  prefix: string,
+  relFile: string,
+  line?: number,
+  column?: number
+): string {
+  const safePath = relFile
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_');
+  const loc = line && line > 0 ? (column && column > 0 ? `-${line}-${column}` : `-${line}`) : '';
+  return `${prefix}-${safePath}${loc}`;
 }
 
 export function clampScore(score: number): number {

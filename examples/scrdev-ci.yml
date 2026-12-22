@@ -23,6 +23,8 @@ jobs:
         with:
           path: '.'
           fail-on: 'high'
+          # strict-ci reads .scrdevignore only from origin/main (prevents PR bypasses)
+          strict-ci: 'true'
           sarif-file: 'scrdev.sarif'
 
       - name: Upload SARIF to GitHub Code Scanning

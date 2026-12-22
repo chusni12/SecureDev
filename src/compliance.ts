@@ -49,13 +49,54 @@ function inferComplianceForFinding(f: SecurityFinding): string[] {
   return ['NIST-SSDF-PW.7', 'ISO-27001-A.8'];
 }
 
-/** Annotates actionable findings with RuleMetadata (ruleId, severity, OWASP, stackCategory) & compliance tags. */
+function computeDeterministicRiskScore(f: SecurityFinding): { riskScore: number; riskFactors: string[] } {
+  const factors: string[] = [];
+  const effSeverity: RuleSeverity = f.severity || mapLevelToSeverity(f.level);
+  let score =
+    effSeverity === 'critical' ? 70 : effSeverity === 'high' ? 55 : effSeverity === 'medium' ? 35 : 15;
+  factors.push(`severity:${effSeverity}(${score})`);
+
+  const normFile = (f.file || '').replace(/\\/g, '/').toLowerCase();
+  if (
+    /(?:^|\/)(?:api|routes|server|functions|supabase\/functions|cloudflare-worker|worker|middleware)\b/.test(
+      normFile
+    )
+  ) {
+    score += 15;
+    factors.push('request-surface(+15)');
+  }
+
+  const ruleKey = (f.ruleId || f.id).toLowerCase();
+  if (
+    /(?:auth-|rls-missing|rls-dangerous-policy|secret-hardcoded|ast-taint-|pr-target|prod-bundle)/.test(
+      ruleKey
+    )
+  ) {
+    score += 10;
+    factors.push('direct-exploit-or-secret(+10)');
+  }
+
+  if (f.category === 'vulnerable-dependencies' && /(?:critical|kev|rce)/i.test(f.detail)) {
+    score += 10;
+    factors.push('high-impact-cve(+10)');
+  }
+
+  return {
+    riskScore: Math.max(1, Math.min(100, score)),
+    riskFactors: factors,
+  };
+}
+
+/** Annotates actionable findings with RuleMetadata (ruleId, severity, OWASP, stackCategory), deterministic riskScore, & compliance tags. */
 export function applyComplianceMapping(report: SecurityAuditReport): SecurityAuditReport {
   const frameworkControls = new Map<string, { count: number; controls: Set<string> }>();
 
   for (const pillar of report.pillars) {
     for (const f of pillar.findings) {
-      if (f.level === 'info') continue;
+      if (f.level === 'info') {
+        f.riskScore = 0;
+        continue;
+      }
       const meta = resolveRuleMetadata(f);
       if (meta) {
         f.ruleId = meta.id;
@@ -69,6 +110,10 @@ export function applyComplianceMapping(report: SecurityAuditReport): SecurityAud
         f.ruleId = f.ruleId || f.id;
         f.severity = f.severity || mapLevelToSeverity(f.level);
       }
+
+      const risk = computeDeterministicRiskScore(f);
+      f.riskScore = risk.riskScore;
+      f.riskFactors = risk.riskFactors;
 
       const tags =
         meta && meta.compliance.length > 0
@@ -85,6 +130,8 @@ export function applyComplianceMapping(report: SecurityAuditReport): SecurityAud
         entry.controls.add(tag);
       }
     }
+    // Sort findings deterministically by descending riskScore (highest-risk actionable findings first)
+    pillar.findings.sort((a, b) => (b.riskScore ?? 0) - (a.riskScore ?? 0));
   }
 
   const complianceSummary: ComplianceControlSummary[] = [...frameworkControls.entries()].map(
@@ -144,6 +191,10 @@ export function formatSarifReport(report: SecurityAuditReport): string {
         artifactLocation: { uri: string };
         region?: { startLine: number; startColumn?: number };
       };
+    }>;
+    suppressions?: Array<{
+      kind: 'external' | 'inSource';
+      justification?: string;
     }>;
   }> = [];
 
@@ -208,6 +259,23 @@ export function formatSarifReport(report: SecurityAuditReport): string {
           : {}),
       });
     }
+  }
+
+  for (const sup of report.suppressedDetails || []) {
+    results.push({
+      ruleId: sup.ruleId,
+      level: 'note',
+      message: { text: sup.title || `Suppressed finding ${sup.ruleId}` },
+      ...(sup.file
+        ? { locations: [{ physicalLocation: { artifactLocation: { uri: sup.file.replace(/\\/g, '/') } } }] }
+        : {}),
+      suppressions: [
+        {
+          kind: 'external',
+          ...(sup.reason ? { justification: `${sup.reason}${sup.expires ? ` (expires: ${sup.expires})` : ''}` } : {}),
+        },
+      ],
+    });
   }
 
   const sarif = {

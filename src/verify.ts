@@ -19,6 +19,7 @@ export interface VerifyTargetOptions {
   url?: string;
   projectPath?: string;
   checkCloud?: boolean;
+  rlsSandbox?: boolean;
   timeoutMs?: number;
 }
 
@@ -206,6 +207,135 @@ export async function verifyLiveTarget(options: VerifyTargetOptions): Promise<Li
           title: 'Cloud Drift Check Dilewati (Supabase CLI Belum Terhubung / Linked)',
           detail: 'Pastikan proyek sudah `supabase link` terautentikasi untuk memeriksa fungsi yatim di cloud.',
         });
+      }
+    }
+  }
+
+  // Optional Docker-based PostgreSQL RLS Runtime Sandbox (--rls-sandbox)
+  if (options.rlsSandbox && options.projectPath) {
+    const migDir = path.join(path.resolve(options.projectPath), 'supabase', 'migrations');
+    if (!fs.existsSync(migDir)) {
+      checks.push({
+        id: 'rls-sandbox-no-migrations',
+        level: 'info',
+        title: 'RLS Sandbox Dilewati (Tidak Ada supabase/migrations)',
+        detail: 'Direktori `supabase/migrations` tidak ditemukan untuk dijalankan di Postgres sandbox.',
+      });
+    } else {
+      let dockerReady = false;
+      try {
+        await execFileAsync('docker', ['info'], { timeout: 3000 });
+        dockerReady = true;
+      } catch {
+        dockerReady = false;
+      }
+
+      if (!dockerReady) {
+        checks.push({
+          id: 'rls-sandbox-docker-unavailable',
+          level: 'info',
+          title: 'RLS Sandbox Dilewati (Docker Tidak Tersedia / Daemon Nonaktif)',
+          detail: 'Docker diperlukan untuk menjalankan `scrdev verify --rls-sandbox` pada Postgres lokal. Jalankan Docker Engine/Desktop lalu coba ulang.',
+        });
+      } else {
+        const containerName = `scrdev-rls-sb-${Date.now()}`;
+        try {
+          await execFileAsync(
+            'docker',
+            [
+              'run',
+              '--rm',
+              '-d',
+              '--name',
+              containerName,
+              '-e',
+              'POSTGRES_PASSWORD=postgres',
+              'postgres:16-alpine',
+            ],
+            { timeout: 20000 }
+          );
+          for (let attempt = 0; attempt < 15; attempt++) {
+            try {
+              await execFileAsync('docker', ['exec', containerName, 'pg_isready', '-U', 'postgres'], { timeout: 2000 });
+              break;
+            } catch {
+              await new Promise((r) => setTimeout(r, 500));
+            }
+          }
+          const bootstrapSql = [
+            "DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+            "DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+            'CREATE SCHEMA IF NOT EXISTS auth;',
+            'CREATE TABLE IF NOT EXISTS auth.users (id uuid PRIMARY KEY DEFAULT gen_random_uuid());',
+            "CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid; $$;",
+          ].join(' ');
+          await execFileAsync(
+            'docker',
+            ['exec', containerName, 'psql', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', bootstrapSql],
+            { timeout: 10000 }
+          );
+
+          const sqlFiles = fs
+            .readdirSync(migDir)
+            .filter((f) => f.endsWith('.sql'))
+            .sort();
+          for (const sf of sqlFiles) {
+            const sqlText = fs.readFileSync(path.join(migDir, sf), 'utf-8');
+            await execFileAsync(
+              'docker',
+              ['exec', '-i', containerName, 'psql', '-U', 'postgres', '-c', sqlText],
+              { timeout: 10000 }
+            ).catch(() => {});
+          }
+
+          const { stdout: tblOut } = await execFileAsync(
+            'docker',
+            [
+              'exec',
+              containerName,
+              'psql',
+              '-U',
+              'postgres',
+              '-Atc',
+              "SELECT tablename || ':' || rowsecurity FROM pg_tables WHERE schemaname='public';",
+            ],
+            { timeout: 5000 }
+          );
+          const unprotected = tblOut
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l.endsWith(':f'))
+            .map((l) => l.split(':')[0]);
+
+          if (unprotected.length > 0) {
+            checks.push({
+              id: 'rls-sandbox-unprotected-tables',
+              level: 'critical',
+              title: `[RLS Sandbox] Tabel Publik Tanpa RLS di Runtime Postgres (${unprotected.length})`,
+              detail: `Eksekusi migrasi pada Postgres lokal mendeteksi \`rowsecurity = false\` pada tabel: ${unprotected.join(', ')}.`,
+              cwe: 'CWE-284',
+              remediation: 'Aktifkan `ALTER TABLE ... ENABLE ROW LEVEL SECURITY;` dan policy ketat di migrasi.',
+            });
+            hasCritical = true;
+            penalty += 35;
+          } else {
+            checks.push({
+              id: 'rls-sandbox-passed',
+              level: 'info',
+              title: '[RLS Sandbox] Eksekusi Migrasi Postgres Lokal Valid',
+              detail: `Seluruh tabel public di Postgres sandbox (${tblOut.trim().split(/\r?\n/).filter(Boolean).length} tabel) terverifikasi mengaktifkan RLS.`,
+            });
+          }
+        } catch (err: unknown) {
+          checks.push({
+            id: 'rls-sandbox-exec-error',
+            level: 'info',
+            title: 'RLS Sandbox Gagal Dijalankan di Docker',
+            detail: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 }).catch(() => {});
+        }
       }
     }
   }
