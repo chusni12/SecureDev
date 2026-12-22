@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   SCRDEV_VERSION,
   buildDeepAuditPromptPlan,
+  checkAiReport,
   formatMarkdownReport,
   formatTerminalReport,
   generateCycloneDxSbom,
@@ -550,6 +551,185 @@ app.post('/run', async (req: any, res: any) => {
 
     const sbVerify = await verifyLiveTarget({ projectPath: tmp, rlsSandbox: true });
     assert.ok(Array.isArray(sbVerify.checks) && sbVerify.checks.length >= 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── P1 2.6: AI Playbook Profiles, Core Rules, Standalone Parts, Check-AI-Report & Resume ─
+test('P1 2.6: Supports minimal/limited/full AI profiles, repeated Aturan Inti, <=400-word core playbook, resume, and check-ai-report validation', async () => {
+  const vulnFixture = path.join(REPO_ROOT, 'test', 'rule-fixtures', 'supabase-rpc-balance-race', 'vulnerable');
+  const rep = await runSecurityAudit(vulnFixture, {
+    skipDeps: true,
+    skipGitFetch: true,
+    skipGitHistory: true,
+  });
+
+  // 1. Minimal profile fits 16k budget, repeats ATURAN INTI at start & end, keeps core playbook <= 400 words
+  const minPlan = buildDeepAuditPromptPlan(rep, { aiProfile: 'minimal' });
+  assert.equal(minPlan.aiProfile, 'minimal');
+  assert.equal(minPlan.tokenBudget, 16_000);
+  assert.ok(minPlan.coreWordCount <= 400, `Core playbook exceeds 400 words: ${minPlan.coreWordCount}`);
+  assert.ok(minPlan.parts.length >= 1);
+  for (const part of minPlan.parts) {
+    assert.ok(part.estimatedTotalTokens <= 16_000, `Part exceeds minimal 16k budget: ${part.estimatedTotalTokens}`);
+    const aturanCount = (part.promptText.match(/ATURAN INTI/g) || []).length;
+    assert.ok(aturanCount >= 2, `Part ${part.partNumber} must repeat ATURAN INTI at top & bottom`);
+    assert.match(part.promptText, /profil_dipakai/i);
+    assert.match(part.promptText, /TIDAK_BISA_DIVERIFIKASI/);
+  }
+  // Minimal Supabase fixture should NOT include unrelated MongoDB/Redis/Firebase playbook appendix
+  assert.ok(!/MongoDB \/ Mongoose:/i.test(minPlan.parts[0].promptText), 'Should omit irrelevant stack appendix');
+
+  // 2. Deterministic check-ai-report validation (valid vs hallucinated evidence vs missing hotspot vs inconsistent kesimpulan)
+  const tmp = makeTmpDir('scrdev-v301-checkai-');
+  try {
+    const migRel = 'supabase/migrations/001_rpc.sql';
+    fs.mkdirSync(path.join(tmp, 'supabase', 'migrations'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({ name: 'ai-chk', dependencies: { '@supabase/supabase-js': '^2.90.0' }, scripts: { build: 'echo ok' } })
+    );
+    fs.writeFileSync(
+      path.join(tmp, migRel),
+      `CREATE OR REPLACE FUNCTION public.pay_order(p_amount numeric)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN
+  UPDATE profiles SET balance = balance - p_amount WHERE id = auth.uid();
+END;
+$$;
+`
+    );
+
+    const tmpRep = await runSecurityAudit(tmp, { skipDeps: true, skipGitFetch: true, skipGitHistory: true });
+    const batchPlan = buildDeepAuditPromptPlan(tmpRep, { aiProfile: 'minimal' });
+    const expectedFiles = batchPlan.parts[0].files.map((f) => f.relPath.replace(/\\/g, '/'));
+    assert.ok(expectedFiles.includes(migRel));
+
+    // Valid AI report
+    const validReportPath = path.join(tmp, 'ai-valid.json');
+    fs.writeFileSync(
+      validReportPath,
+      JSON.stringify({
+        profil_dipakai: 'minimal',
+        batch: 'part-1',
+        reviewed: expectedFiles,
+        skipped: [],
+        findings: [
+          {
+            id: 'F1',
+            temuan_scanner: 'supabase-rpc-balance-race',
+            status: 'TERBUKTI',
+            tingkat: 'CRITICAL',
+            lokasi: `${migRel}:4`,
+            bukti: 'UPDATE profiles SET balance = balance - p_amount WHERE id = auth.uid();',
+            alur: 'p_amount -> UPDATE profiles tanpa WHERE balance >= p_amount',
+            serangan: 'kirim p_amount melebihi saldo atau negatif',
+            perbaikan_minimal: 'Tambahkan SELECT ... FOR UPDATE dan AND balance >= p_amount',
+            keyakinan: 'tinggi',
+          },
+        ],
+        lanjut_dari: null,
+        kesimpulan: 'PERLU_PERBAIKAN',
+      })
+    );
+    const validCheck = checkAiReport(validReportPath, { projectPath: tmp, batchHotspots: expectedFiles });
+    assert.equal(validCheck.valid, true, `Expected valid report, got errors: ${validCheck.errors.join('; ')}`);
+
+    // Hallucinated code evidence -> MUST fail
+    const badEvidencePath = path.join(tmp, 'ai-bad-evidence.json');
+    fs.writeFileSync(
+      badEvidencePath,
+      JSON.stringify({
+        profil_dipakai: 'minimal',
+        batch: 'part-1',
+        reviewed: expectedFiles,
+        skipped: [],
+        findings: [
+          {
+            id: 'F1',
+            temuan_scanner: 'supabase-rpc-balance-race',
+            status: 'TERBUKTI',
+            lokasi: `${migRel}:4`,
+            bukti: 'THIS_CODE_DOES_NOT_EXIST_IN_FILE();',
+            perbaikan_minimal: 'fix',
+          },
+        ],
+        lanjut_dari: null,
+        kesimpulan: 'PERLU_PERBAIKAN',
+      })
+    );
+    const badEvCheck = checkAiReport(badEvidencePath, { projectPath: tmp, batchHotspots: expectedFiles });
+    assert.equal(badEvCheck.valid, false, 'Hallucinated evidence must fail check-ai-report');
+
+    // Inconsistent kesimpulan when skipped is non-empty -> MUST fail
+    const badConcPath = path.join(tmp, 'ai-bad-conc.json');
+    fs.writeFileSync(
+      badConcPath,
+      JSON.stringify({
+        profil_dipakai: 'minimal',
+        batch: 'part-1',
+        reviewed: [],
+        skipped: [{ file: expectedFiles[0], alasan: 'konteks habis' }],
+        findings: [],
+        lanjut_dari: `${expectedFiles[0]}:1`,
+        kesimpulan: 'TIDAK_ADA_TEMUAN_TERBUKTI_DALAM_CAKUPAN',
+      })
+    );
+    const badConcCheck = checkAiReport(badConcPath, { projectPath: tmp, batchHotspots: expectedFiles });
+    assert.equal(badConcCheck.valid, false, 'Skipped non-empty without BELUM_LENGKAP must fail');
+
+    // Missing hotspot coverage -> MUST fail
+    const missHotspotPath = path.join(tmp, 'ai-miss-hotspot.json');
+    fs.writeFileSync(
+      missHotspotPath,
+      JSON.stringify({
+        profil_dipakai: 'minimal',
+        batch: 'part-1',
+        reviewed: [],
+        skipped: [],
+        findings: [],
+        lanjut_dari: null,
+        kesimpulan: 'TIDAK_ADA_TEMUAN_TERBUKTI_DALAM_CAKUPAN',
+      })
+    );
+    const missCheck = checkAiReport(missHotspotPath, { projectPath: tmp, batchHotspots: expectedFiles });
+    assert.equal(missCheck.valid, false, 'Missing hotspot in reviewed/skipped must fail');
+
+    // Resume skips reviewed files and retains incomplete lanjut_dari files
+    const resumeFile = path.join(tmp, 'ai-resume.json');
+    fs.writeFileSync(
+      resumeFile,
+      JSON.stringify({
+        profil_dipakai: 'minimal',
+        batch: 'part-1',
+        reviewed: expectedFiles,
+        skipped: [],
+        findings: [],
+        lanjut_dari: null,
+        kesimpulan: 'TIDAK_ADA_TEMUAN_TERBUKTI_DALAM_CAKUPAN',
+      })
+    );
+    const resumedPlan = buildDeepAuditPromptPlan(tmpRep, { aiProfile: 'minimal', resumeReportPath: resumeFile });
+    assert.equal(resumedPlan.totalHotspots, 0, 'Resume with all files reviewed leaves 0 remaining hotspots');
+
+    // CLI check-ai-report returns exit 0 on valid & exit 1 on invalid
+    const cliPath = path.resolve(REPO_ROOT, 'bin', 'scrdev.js');
+    const cliOk = execFileSync(process.execPath, [cliPath, 'check-ai-report', validReportPath, '--path', tmp], {
+      encoding: 'utf-8',
+    });
+    assert.match(cliOk, /VALID/i);
+
+    let failedExit = 0;
+    try {
+      execFileSync(process.execPath, [cliPath, 'check-ai-report', badEvidencePath, '--path', tmp], {
+        encoding: 'utf-8',
+        stdio: 'pipe',
+      });
+    } catch (e) {
+      failedExit = e.status;
+    }
+    assert.equal(failedExit, 1, 'CLI check-ai-report must exit 1 on hallucinated evidence');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

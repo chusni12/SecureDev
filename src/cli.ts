@@ -9,7 +9,9 @@ import {
 } from './formatters.js';
 import {
   buildDeepAuditPromptPlan,
+  checkAiReport,
   clampBatchSize,
+  normalizeAiProfile,
   parseTokenBudget,
   writeDeepAuditPromptFiles,
 } from './deep-audit.js';
@@ -38,6 +40,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     'detect',
     'sbom',
     'verify',
+    'check-ai-report',
     'serve',
     'mcp',
     'menu',
@@ -103,7 +106,9 @@ Penggunaan:
                                 Menghasilkan SBOM CycloneDX v1.5 JSON
   scrdev verify [--url https://...] [--path <dir>] [--cloud] [--rls-sandbox] [--json]
                                 Verifikasi live HTTP headers, CORS, file exposure, cloud drift & RLS sandbox Postgres (read-only)
-  scrdev serve [--port 4050] [--path <dir>]
+  scrdev check-ai-report <laporan.json> [--path <dir>] [--json]
+                                Memvalidasi laporan audit JSON dari AI secara deterministik (anti-halusinasi bukti)
+  scrdev serve [--port 4050] [--path <dir>] [--allow-path <d1,d2>]
                                 Menyalakan Web Dashboard & REST API (/api/security/audit)
   scrdev mcp                    Menjalankan MCP JSON-RPC stdio server
   scrdev --version              Menampilkan versi CLI
@@ -112,6 +117,8 @@ Opsi 'scan':
   --json                        Cetak laporan JSON lengkap ke stdout
   --sarif [file]                Ekspor / cetak laporan format SARIF v2.1.0 (GitHub Code Scanning)
   --prompt                      Cetak prompt Auto-Fix & Deep-Audit AI (otomatis split multi-part jika besar)
+  --ai-profile <profil>         Profil model AI untuk --prompt (full | limited | minimal)
+  --resume <laporan.json>       Lanjutkan prompt dari file laporan AI sebelumnya (lewati reviewed)
   --batch-size <5-50>           Maks file hotspot per batch ruang kode untuk --prompt (default: 10)
   --token-budget <100k|200k>    Budget konteks token AI per part untuk --prompt (default: 100k)
   --prompts-dir <dir>           Folder tujuan simpan file multi-part .md (default: <project>/scrdev-prompts)
@@ -192,6 +199,29 @@ async function main(): Promise<void> {
     } else {
       console.log(jsonOut);
     }
+    return;
+  }
+
+  if (command === 'check-ai-report') {
+    const reportArg = positionals[0] || (typeof flags.report === 'string' ? flags.report : '');
+    if (!reportArg) {
+      console.error('[ScrDev Error] Gunakan: scrdev check-ai-report <laporan.json> [--path <dir>]');
+      process.exit(1);
+    }
+    const projectPath = typeof flags.path === 'string' ? flags.path : process.cwd();
+    const profile = typeof flags.profile === 'string' ? normalizeAiProfile(flags.profile) : undefined;
+    const res = checkAiReport(reportArg, { projectPath, profile });
+    if (flags.json === true) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.valid) {
+      console.log(
+        `VALID: Laporan AI lulus validasi deterministik (${res.checkedFindings} findings, ${res.reviewedCount} reviewed, ${res.skippedCount} skipped).`
+      );
+    } else {
+      console.error(`INVALID: Laporan AI gagal validasi (${res.errors.length} pelanggaran):`);
+      for (const e of res.errors) console.error(`  - ${e}`);
+    }
+    if (!res.valid) process.exit(1);
     return;
   }
 
@@ -312,23 +342,27 @@ async function main(): Promise<void> {
   } else if (flags.json === true) {
     printedOutput = JSON.stringify(report, null, 2);
   } else if (flags.prompt === true) {
+    const aiProfile = typeof flags['ai-profile'] === 'string' ? normalizeAiProfile(flags['ai-profile']) : undefined;
     const batchSize =
       typeof flags['batch-size'] === 'string'
         ? clampBatchSize(parseInt(flags['batch-size'].replace(/^\//, ''), 10))
-        : 10;
+        : undefined;
     const tokenBudget =
-      typeof flags['token-budget'] === 'string'
+      typeof flags['token-budget'] === 'string' || typeof flags['token-budget'] === 'number'
         ? parseTokenBudget(flags['token-budget'])
-        : 100_000;
+        : undefined;
     const customPromptsDir =
       typeof flags['prompts-dir'] === 'string' ? path.resolve(flags['prompts-dir']) : null;
     const promptsDirAbs = customPromptsDir || path.join(report.projectPath, 'scrdev-prompts');
     const promptsDirRel = path.relative(report.projectPath, promptsDirAbs) || 'scrdev-prompts';
+    const resumeReportPath = typeof flags.resume === 'string' ? path.resolve(flags.resume) : undefined;
 
     const plan = buildDeepAuditPromptPlan(report, {
+      aiProfile,
       batchSize,
       tokenBudget,
       promptsDirRel,
+      resumeReportPath,
     });
 
     if (plan.parts.length > 1 || customPromptsDir) {
